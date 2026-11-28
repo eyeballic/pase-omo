@@ -1,6 +1,11 @@
 import type { PluginCleanup } from "@getpaseo/plugin";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 
+// OmO's model-catalog probe can stop answering `get_available_models` when
+// DO_NOT_TRACK is absent, leaving the daemon's provider refresh to time out.
+// This process env reaches the catalog probe and every session the provider spawns.
+process.env.DO_NOT_TRACK ??= "1";
+
 import { activeRuns } from "./server/chat/active.js";
 import { agentDagSnapshot, createPublisher } from "./server/chat/publisher.js";
 import { getSnapshot, listSessions, locateDag } from "./server/dag/dag.js";
