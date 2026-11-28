@@ -98,10 +98,10 @@ function fromGlobalInstall(searched: string[]): OmoLaunch | undefined {
  * The daemon user's own Bun global install: `~/.bun/bin/bun` running
  * `~/.bun/install/global/node_modules/omo-ai/bin/omo.js`.
  *
- * Preferred over a PATH search because the daemon's PATH is not the login
- * shell's: an `omo` found there may be a wrapper or version-manager shim that
- * exits 127 when it cannot find its own runtime. Both paths hang off the
- * daemon user's home, so each machine uses the omo of the account running Paseo.
+ * Fallback when no `omo` is reachable on PATH. The daemon does not necessarily
+ * inherit a login shell's PATH, so an install that works in a terminal can be
+ * invisible to a PATH search. Both paths hang off the daemon user's home, so
+ * each machine uses the omo of the account running Paseo.
  */
 function fromBunGlobalInstall(): OmoLaunch | undefined {
   const home = homedir();
@@ -220,11 +220,11 @@ export function resolveOmoLaunch(env: NodeJS.ProcessEnv = process.env): OmoLaunc
     return { command: binary, base: [], origin: "PASEO_OMO_BINARY" };
   }
 
-  const bunGlobal = fromBunGlobalInstall();
-  if (bunGlobal) return bunGlobal;
-
   const onPath = fromPath();
   if (onPath) return { command: onPath, base: [], origin: "PATH" };
+
+  const bunGlobal = fromBunGlobalInstall();
+  if (bunGlobal) return bunGlobal;
 
   // Report what was looked at: "not found" while omo is demonstrably installed
   // is otherwise impossible to act on, and the usual cause is a daemon PATH that
