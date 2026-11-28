@@ -10,6 +10,8 @@ export interface OmoResponse {
   success: boolean;
   data?: unknown;
   error?: string;
+  /** Typed refusal, e.g. `streaming` on a tree move during a response. */
+  errorCode?: string;
 }
 
 /** Any uncorrelated record. `type` is the wire type verbatim. */

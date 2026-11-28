@@ -6,6 +6,17 @@ import { WRAP_ROW_KIND, WRAP_ROW_VERSION, splitHarnessWraps, toWrapRow } from ".
 type TextRole = "user" | "assistant";
 
 /**
+ * Provider identity for a user bubble: the Paseo submission that produced it,
+ * the OmO session entry that stored it, and the token Paseo hands back when the
+ * user rewinds to it.
+ */
+export interface UserMessageIdentity {
+  clientMessageId?: string;
+  messageId?: string;
+  revertToken?: string;
+}
+
+/**
  * Turns one user/assistant string into the timeline items the chat should show.
  *
  * Harness XML becomes compact wrap rows; leftover prose keeps the native
@@ -16,7 +27,7 @@ export function visibleTimelineItems(
   role: TextRole,
   id: string,
   text: string,
-  extra?: { clientMessageId: string },
+  extra?: UserMessageIdentity,
 ): ProviderTimelineItem[] {
   const { wraps, remaining } = splitHarnessWraps(text);
   const items: ProviderTimelineItem[] = [];
@@ -38,11 +49,14 @@ export function visibleTimelineItems(
 
   if (remaining.length === 0) return items;
   if (role === "user") {
-    items.push(
-      extra === undefined
-        ? { type: "user_message", id, text: remaining }
-        : { type: "user_message", id, text: remaining, clientMessageId: extra.clientMessageId },
-    );
+    items.push({
+      type: "user_message",
+      id,
+      text: remaining,
+      ...(extra?.clientMessageId !== undefined ? { clientMessageId: extra.clientMessageId } : {}),
+      ...(extra?.messageId !== undefined ? { messageId: extra.messageId } : {}),
+      ...(extra?.revertToken !== undefined ? { revertToken: extra.revertToken } : {}),
+    });
     return items;
   }
   items.push({ type: "assistant_message", id, text: remaining });

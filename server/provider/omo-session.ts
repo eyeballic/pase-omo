@@ -16,7 +16,7 @@ import { todoItems, toolCallDetail, toolResultText } from "./tool-detail.js";
 import { finalTodoPublication, holdTodo, type TodoPublishItem } from "./todo-publish.js";
 import { lastPublishedTodo, rememberPublishedTodo } from "./todo-memory.js";
 import { readTaskRecords, taskChildEvents, type TaskState } from "./task-watch.js";
-import { visibleTimelineItems } from "./text-wrap.js";
+import { type UserMessageIdentity, visibleTimelineItems } from "./text-wrap.js";
 
 type Json = Record<string, unknown>;
 
@@ -38,6 +38,13 @@ const PROCESS_EXIT_GRACE_MS = 5_000;
  */
 const TASK_POLL_ACTIVE_MS = 2_000;
 const TASK_POLL_IDLE_MS = 15_000;
+
+/**
+ * How many submitted prompts may wait for OmO to name their entry. Prompts are
+ * acknowledged within the same turn, so this only bounds a prompt whose child
+ * died before persisting.
+ */
+const USER_ECHO_LIMIT = 16;
 
 function withTimeout(promise: Promise<void>, ms: number): Promise<void> {
   return new Promise<void>((resolve) => {
@@ -274,6 +281,17 @@ interface PendingUi {
   form?: FormQuestion[];
 }
 
+/** A published user bubble whose OmO entry id has not arrived yet. */
+interface PendingUserEcho {
+  /** Timeline id of the bubble already published for this prompt. */
+  itemId: string;
+  clientMessageId: string;
+  /** The text sent to OmO, which is what its entry echoes back. */
+  promptText: string;
+  /** The prose the bubble shows; empty when the prompt was only harness XML. */
+  visibleText: string;
+}
+
 export interface OmoSessionOptions {
   paseoSessionId: string;
   launch: OmoLaunch;
@@ -308,6 +326,8 @@ export class OmoSession {
   private readonly flushTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly toolCalls = new Map<string, { name: string; args: unknown }>();
   private readonly pendingUi = new Map<string, PendingUi>();
+  /** User bubbles published before OmO named the entry that stored them. */
+  private readonly pendingUserEchoes: PendingUserEcho[] = [];
   /** Rendered content of the last todo card published for this session. */
   private lastTodoSignature: string | undefined;
   /** Latest list seen this turn, drawn once when the turn ends. */
@@ -440,9 +460,30 @@ export class OmoSession {
     role: "user" | "assistant",
     id: string,
     text: string,
-    extra?: { clientMessageId: string },
+    extra?: UserMessageIdentity,
   ): void {
     for (const item of visibleTimelineItems(role, id, text, extra)) this.item(item);
+  }
+
+  /**
+   * Publish a user bubble and keep it until OmO names the entry that stored it.
+   *
+   * Paseo will not rewind a submitted prompt the provider has not acknowledged,
+   * so an entry id has to be attached after the fact (`handleEntryAppended`).
+   */
+  private publishUserPrompt(itemId: string, clientMessageId: string, text: string): void {
+    const items = visibleTimelineItems("user", itemId, text, { clientMessageId });
+    for (const item of items) this.item(item);
+    const bubble = items.find((item) => item.type === "user_message");
+    this.pendingUserEchoes.push({
+      itemId,
+      clientMessageId,
+      promptText: text,
+      // A harness-only prompt publishes no bubble, but its entry still needs an
+      // identity: Paseo keeps the submitted row and refuses to rewind it otherwise.
+      visibleText: bubble?.type === "user_message" ? bubble.text : "",
+    });
+    if (this.pendingUserEchoes.length > USER_ECHO_LIMIT) this.pendingUserEchoes.shift();
   }
 
   /**
@@ -591,6 +632,19 @@ export class OmoSession {
 
   /** Rebuild the visible conversation from OmO's own message log. */
   private async replay(): Promise<void> {
+    const identities = await this.replayIdentities();
+    let identityAt = 0;
+    /** The entry id of the next replayed message with this role and text. */
+    const takeIdentity = (role: string, text: string): string | undefined => {
+      for (let position = identityAt; position < identities.length; position += 1) {
+        const candidate = identities[position];
+        if (!candidate || candidate.role !== role || candidate.text !== text) continue;
+        identityAt = position + 1;
+        return candidate.id;
+      }
+      return undefined;
+    };
+
     let messages: unknown;
     try {
       const data = await this.proc.call<{ messages?: unknown }>("get_messages", {}, 60_000);
@@ -609,7 +663,13 @@ export class OmoSession {
       if (message.display === false) continue;
       const text = messageText(message.content);
       if (role === "user" && text) {
-        this.publishVisibleText("user", `replay-user-${index}`, text);
+        const entryId = takeIdentity("user", text);
+        this.publishVisibleText(
+          "user",
+          `replay-user-${index}`,
+          text,
+          entryId ? { messageId: entryId, revertToken: entryId } : undefined,
+        );
         continue;
       }
       if (role !== "assistant") continue;
@@ -628,6 +688,55 @@ export class OmoSession {
     }
   }
 
+  /**
+   * The active branch's message entries, in conversation order.
+   *
+   * `get_messages` carries message bodies but no entry ids, so a replayed bubble
+   * would lose the identity rewind needs. Walking the durable tree from its leaf
+   * gives each message the id OmO stored it under and leaves out the abandoned
+   * branches that `get_messages` never showed.
+   */
+  private async replayIdentities(): Promise<Array<{ role: string; id: string; text: string }>> {
+    let data: { entries?: unknown; leafId?: unknown };
+    try {
+      data = await this.proc.call<{ entries?: unknown; leafId?: unknown }>("get_entries", {}, 60_000);
+    } catch (error) {
+      this.options.log(`get_entries for replay skipped: ${describe(error)}`);
+      return [];
+    }
+    const byId = new Map<string, Json>();
+    if (Array.isArray(data?.entries)) {
+      for (const value of data.entries) {
+        if (typeof value !== "object" || value === null) continue;
+        const entry = value as Json;
+        if (typeof entry.id === "string") byId.set(entry.id, entry);
+      }
+    }
+    const branch: Json[] = [];
+    const seen = new Set<string>();
+    let cursor = typeof data?.leafId === "string" ? data.leafId : undefined;
+    while (cursor !== undefined && byId.has(cursor) && !seen.has(cursor)) {
+      seen.add(cursor);
+      const entry = byId.get(cursor);
+      if (!entry) break;
+      branch.push(entry);
+      cursor = typeof entry.parentId === "string" ? entry.parentId : undefined;
+    }
+    branch.reverse();
+
+    const identities: Array<{ role: string; id: string; text: string }> = [];
+    for (const entry of branch) {
+      if (entry.type !== "message" || typeof entry.id !== "string") continue;
+      const message = entry.message;
+      if (typeof message !== "object" || message === null) continue;
+      const role = roleOf(message);
+      if (role !== "user" && role !== "assistant") continue;
+      if ((message as Json).display === false) continue;
+      identities.push({ role, id: entry.id, text: messageText((message as Json).content) ?? "" });
+    }
+    return identities;
+  }
+
   // ---------------------------------------------------------------- prompting
 
   prompt(clientMessageId: string, text: string, images: Array<{ data: string; mimeType: string }>, steer: boolean): void {
@@ -641,7 +750,7 @@ export class OmoSession {
         });
         return;
       }
-      this.publishVisibleText("user", `user-steer-${clientMessageId}`, text, { clientMessageId });
+      this.publishUserPrompt(`user-steer-${clientMessageId}`, clientMessageId, text);
       void this.proc
         .call("steer", { message: text, ...(images.length > 0 ? { images } : {}) })
         .catch((error: unknown) => this.reportPromptFailure(clientMessageId, error));
@@ -657,7 +766,7 @@ export class OmoSession {
     this.turnSeq += 1;
     const turnId = `turn-${this.turnSeq}`;
     this.activeTurnId = turnId;
-    this.publishVisibleText("user", `user-${this.turnSeq}`, text, { clientMessageId });
+    this.publishUserPrompt(`user-${this.turnSeq}`, clientMessageId, text);
     this.emit({ type: "session.prompt_result", sessionId: this.sessionId, clientMessageId, result: { type: "turn", turnId } });
     this.emit({ type: "session.turn", sessionId: this.sessionId, turnId, state: "started" });
     void this.proc
@@ -680,6 +789,59 @@ export class OmoSession {
 
   async interrupt(): Promise<void> {
     await this.proc.call("abort", {}, 30_000);
+  }
+
+  /**
+   * Move OmO's session leaf in front of `token`, the entry id of a user message.
+   *
+   * `navigate_tree` applies the `/tree` selection rule: a user message moves the
+   * leaf to its parent and returns its text, which is exactly what rewinding the
+   * conversation means — the target message and everything after it leave the
+   * active branch. Paseo replaces this session with a replayed one right after,
+   * so the child is stopped here to release the session file for its successor.
+   */
+  async revert(token: unknown): Promise<void> {
+    if (typeof token !== "string" || token.length === 0) {
+      throw new Error("OmO rewind needs the entry id of a user message");
+    }
+    const data = await this.navigateTree(token);
+    if (data?.outcome !== "navigated") throw new Error(`OmO refused to rewind to entry ${token}`);
+    this.discardStreams();
+    // Intentional exit: the reopened session speaks for this conversation now.
+    this.suspended = true;
+    this.proc.stop();
+    await withTimeout(this.proc.whenExited, PROCESS_EXIT_GRACE_MS);
+  }
+
+  /**
+   * Move the leaf, waiting out a response OmO is still finishing.
+   *
+   * Paseo considers a turn done when its reply lands, while OmO refuses a tree
+   * move until the run has fully settled and answers `errorCode: "streaming"`.
+   * The refusal comes before anything is written, so retrying it is safe.
+   */
+  private async navigateTree(token: string): Promise<{ outcome?: unknown }> {
+    const deadline = Date.now() + 10_000;
+    for (;;) {
+      const response = await this.proc.request("navigate_tree", { entryId: token }, 60_000);
+      if (response.success) return (response.data ?? {}) as { outcome?: unknown };
+      if (response.errorCode !== "streaming" || Date.now() >= deadline) {
+        throw new Error(response.error || "OmO refused to navigate the session tree");
+      }
+      await new Promise<void>((resolve) => setTimeout(resolve, 250));
+    }
+  }
+
+  /** Drop what the branch being abandoned was still streaming. */
+  private discardStreams(): void {
+    for (const timer of this.flushTimers.values()) clearTimeout(timer);
+    this.flushTimers.clear();
+    this.textBuffers.clear();
+    this.toolCalls.clear();
+    this.pendingTodoItems = undefined;
+    this.todoCardReady = undefined;
+    this.pendingUserEchoes.length = 0;
+    this.activeTurnId = null;
   }
 
   /** True while this session has no child process, i.e. between suspend and resume. */
@@ -923,6 +1085,9 @@ export class OmoSession {
       case "message_end":
         this.handleMessageEnd(event.message);
         return;
+      case "entry_appended":
+        this.handleEntryAppended(event.entry);
+        return;
       case "tool_execution_start":
       case "tool_execution_update":
       case "tool_execution_end":
@@ -1104,6 +1269,40 @@ export class OmoSession {
     const id = this.streamItemId("assistant", 0);
     this.textBuffers.set(id, text);
     this.flush(id, "assistant");
+  }
+
+  /**
+   * OmO's durable entry id for a message it just stored.
+   *
+   * The user bubble published at prompt time has no provider id yet, and Paseo
+   * refuses to rewind a submitted prompt the provider has not acknowledged.
+   * Matching the entry back to its prompt and publishing the bubble again under
+   * a fresh id with that entry id is what lets the daemon record
+   * `providerMessageId`; the repeated text under a new id survives the daemon's
+   * identical-snapshot filter, which would drop it under the original id.
+   */
+  private handleEntryAppended(raw: unknown): void {
+    if (typeof raw !== "object" || raw === null) return;
+    const entry = raw as Json;
+    if (entry.type !== "message") return;
+    const message = entry.message;
+    if (typeof message !== "object" || message === null) return;
+    if (roleOf(message) !== "user") return;
+    const entryId = typeof entry.id === "string" ? entry.id : undefined;
+    if (!entryId) return;
+    const text = messageText((message as Json).content) ?? "";
+    const index = this.pendingUserEchoes.findIndex((pending) => samePrompt(pending.promptText, text));
+    if (index < 0) return;
+    const pending = this.pendingUserEchoes.splice(index, 1)[0];
+    if (!pending) return;
+    this.item({
+      type: "user_message",
+      id: `${pending.itemId}-entry`,
+      text: pending.visibleText || pending.promptText,
+      clientMessageId: pending.clientMessageId,
+      messageId: entryId,
+      revertToken: entryId,
+    });
   }
 
   private handleTool(event: OmoEvent): void {
@@ -1288,6 +1487,11 @@ function roleOf(message: unknown): string | undefined {
   if (typeof message !== "object" || message === null) return undefined;
   const role = (message as Json).role;
   return typeof role === "string" ? role : undefined;
+}
+
+/** The prompt text OmO stores for an RPC submission is the text it was sent. */
+function samePrompt(a: string, b: string): boolean {
+  return a.trim() === b.trim();
 }
 
 /** OmO message content is a string or an array of typed parts. */

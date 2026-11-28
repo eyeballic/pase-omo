@@ -31,6 +31,9 @@ const CAPABILITIES = [
   "session.configure",
   "session.list",
   "session.persistence",
+  // Rewinding a conversation moves OmO's session leaf with `navigate_tree`; the
+  // daemon then replays the provider history for the new branch.
+  "session.revert.conversation",
   // Child sessions for `task()` runs. The daemon rejects a child whose parent
   // did not negotiate this - "Provider parent session did not negotiate
   // session.subsession" - so the subagent rows depend on it being offered here.
@@ -369,6 +372,16 @@ function createOmoConnection(capabilities: readonly string[]): ProviderConnectio
         return;
       }
       case "session.revert":
+        try {
+          if (input.scope !== "conversation") {
+            throw new Error(`OmO cannot rewind ${input.scope}`);
+          }
+          await requireSession(input.sessionId).revert(input.token);
+          emit({ type: "request.completed", requestId: input.requestId });
+        } catch (error) {
+          fail(input.requestId, error);
+        }
+        return;
       case "session.archive":
       case "session.unarchive":
         emit({ type: "request.failed", requestId: input.requestId, error: { message: "Not supported by OmO" } });
