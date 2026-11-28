@@ -55,9 +55,14 @@ describe("unified client contributions", () => {
       "open-folders-panel",
     ]);
     expect(rec.surfaces).toEqual(["dag-global"]);
-    // The DAG run card, plus the live todo card that replaces the built-in
-    // todo row and its transformer.
-    expect([...rec.renderers].sort()).toEqual(["omo-dag-run@1", "omo-todo@1", "omo-wrap@1"]);
+    // The DAG run card, the read-only child-task card, plus the live todo card
+    // that replaces the built-in todo row and its transformer.
+    expect([...rec.renderers].sort()).toEqual([
+      "omo-dag-run@1",
+      "omo-subagent-task@1",
+      "omo-todo@1",
+      "omo-wrap@1",
+    ]);
     expect(rec.transformers).toEqual([
       "omo-todo",
       "omo-todo-calls",

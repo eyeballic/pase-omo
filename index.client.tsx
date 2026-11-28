@@ -7,6 +7,7 @@ import { contributeDagPill } from "./client/dag-pill.js";
 import { FoldersPanel } from "./client/folders-panel.js";
 import { DagGlobalSurface, DagPanel } from "./client/dag.js";
 import { DagRunRow } from "./client/dag-row.js";
+import { contributeSubagentCard } from "./client/subagent-card.js";
 import { contributeTodoClient } from "./client/todo-card.js";
 import { contributeWrapClient } from "./client/wrap-card.js";
 import { contributeUpdateButton, OmoUpdatePanel } from "./client/update-button.js";
@@ -142,6 +143,7 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
     contributeDagPill(client),
     contributeUpdateButton(client),
     contributeTodoClient(client),
+    contributeSubagentCard(client),
     contributeWrapClient(client),
   );
 

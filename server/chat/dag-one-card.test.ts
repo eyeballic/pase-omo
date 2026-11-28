@@ -40,6 +40,7 @@ async function fixture() {
   const cwd = join(root, "project");
   const paseoHome = join(root, "paseo");
   vi.stubEnv("PASEO_HOME", paseoHome);
+  vi.stubEnv("OMO_CODING_AGENT_DIR", join(root, "omo-agent"));
   vi.stubEnv("PASEO_OMO_TASK_STATE_DIR", "");
   vi.stubEnv("OMO_HERDR_DAG_TASK_STATE_DIR", "");
 

@@ -1,5 +1,7 @@
 import type { PluginHookAgent, PluginHookContext } from "@getpaseo/plugin/server";
 import type { PluginTimelineItem } from "@getpaseo/protocol/agent-types";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import type { DagRow } from "../../shared/row.js";
 
@@ -70,12 +72,14 @@ function context(): PluginHookContext {
 beforeEach(() => {
   vi.useFakeTimers();
   vi.spyOn(console, "log").mockImplementation(() => {});
+  vi.stubEnv("OMO_CODING_AGENT_DIR", join(tmpdir(), "omo-agent-none"));
   appends = [];
   runStore.row = row("2026-09-15T00:00:00.000Z");
 });
 
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   vi.useRealTimers();
 });
 
