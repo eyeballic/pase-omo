@@ -9,9 +9,9 @@ process.env.DO_NOT_TRACK ??= "1";
 import { activeRuns } from "./server/chat/active.js";
 import { agentDagSnapshot, createPublisher } from "./server/chat/publisher.js";
 import { getSnapshot, listSessions, locateDag } from "./server/dag/dag.js";
-import { listProjects } from "./server/dag/projects.js";
 import { registerApprovalHandlers } from "./server/provider/approval.js";
 import { omoSessionRegistry } from "./server/provider/session-registry.js";
+import { listProjects } from "./server/provider/session-source.js";
 import { publishTodoCard } from "./server/provider/todo-card.js";
 import { createOmoProvider } from "./server/provider/provider.js";
 import { registerUpdateHandlers } from "./server/provider/update.js";
@@ -54,7 +54,11 @@ export default function contribute(server: PluginServerContext): PluginCleanup {
   const releaseIpcObserver = observeIpcTeardown();
   const publisher = createPublisher();
 
-  server.registerProvider(createOmoProvider());
+  // The bundled `omo` provider owns live OmO sessions and is what a legacy chat
+  // runs on. A daemon can opt out of it (PASEO_OMO_PROVIDER=off) while keeping
+  // every RPC and hook below: those surfaces also serve Pi sessions, which the
+  // host provider owns.
+  if (process.env.PASEO_OMO_PROVIDER !== "off") server.registerProvider(createOmoProvider());
 
   server.handle(listSessionsRpc, listSessions);
   server.handle(getSnapshotRpc, getSnapshot);

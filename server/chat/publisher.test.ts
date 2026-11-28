@@ -175,3 +175,20 @@ test("a run that did not change is not republished after the grace window closes
   expect(appends.map((item) => item.id)).toEqual(["dag-dag_1"]);
   publisher.dispose();
 });
+
+test("a provider outside the dag capability is not watched, even when its id contains omo", async () => {
+  const { agent, saveRun, saveAgentRecord } = await fixture();
+  await saveAgentRecord();
+  await saveRun("dag_1", "completed");
+  const context = stubContext();
+  const publisher = createPublisher();
+
+  const other = { ...agent, provider: "omox" };
+  await publisher.onTurnStarted(other, context);
+  await publisher.onTurnEnded(other, context);
+  await vi.advanceTimersByTimeAsync(GRACE_MS + 1000);
+  await publisher.settle();
+
+  expect(appends).toEqual([]);
+  publisher.dispose();
+});

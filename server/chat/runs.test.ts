@@ -2,7 +2,8 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
-import { readRows, resolveAgent } from "./runs.js";
+import { agentSessionSource } from "../provider/session-source.js";
+import { readRows } from "./runs.js";
 
 /**
  * The chat reader turns the OmO run store into timeline cards. Every failure it
@@ -129,11 +130,116 @@ test("an agent record that cannot be parsed is a visible error, not an unknown a
   const { write, agentRecord } = await fixture();
   await write(agentRecord, "{ broken");
 
-  await expect(resolveAgent("agent-1")).rejects.toMatchObject({ code: "PASEO_INVALID_RECORD", path: agentRecord });
+  await expect(agentSessionSource.session("agent-1")).rejects.toMatchObject({
+    code: "PASEO_INVALID_RECORD",
+    path: agentRecord,
+  });
 });
 
 test("a daemon that has written no agent records resolves to nothing", async () => {
   await fixture();
 
-  await expect(resolveAgent("agent-1")).resolves.toEqual({ cwd: null, sessionId: null });
+  await expect(agentSessionSource.session("agent-1")).resolves.toEqual({
+    provider: null,
+    cwd: null,
+    sessionId: null,
+  });
+});
+
+/** The legacy provider keeps its session file inside a plugin envelope. */
+test("a legacy OmO record resolves the session id inside its plugin envelope", async () => {
+  const { cwd, write, agentRecord } = await fixture();
+  const sessionFile = "/home/daemon/.omo/agent/sessions/bucket/2026-09-15T00-00-00_session-current.jsonl";
+  await write(
+    agentRecord,
+    JSON.stringify({
+      provider: "omo",
+      cwd,
+      runtimeInfo: { provider: "omo", sessionId: `plugin:${JSON.stringify({ version: 1, data: { sessionFile } })}` },
+    }),
+  );
+
+  await expect(agentSessionSource.session("agent-1")).resolves.toEqual({
+    provider: "omo",
+    cwd,
+    sessionId: "session-current",
+    sessionFile,
+  });
+});
+
+/** Pi writes a bare UUID into runtimeInfo and the file path into persistence. */
+test("a Pi record resolves the session id from persistence.nativeHandle", async () => {
+  const { cwd, write, agentRecord } = await fixture();
+  const sessionId = "01a21829-2e85-75b5-be44-a28a67e68067";
+  const nativeHandle = `/home/daemon/.omo/agent/sessions/bucket/2026-11-26T14-01-21-797Z_${sessionId}.jsonl`;
+  await write(
+    agentRecord,
+    JSON.stringify({
+      provider: "omo-native",
+      cwd,
+      runtimeInfo: { provider: "omo-native", sessionId },
+      persistence: { provider: "omo-native", sessionId, nativeHandle },
+    }),
+  );
+
+  await expect(agentSessionSource.session("agent-1")).resolves.toEqual({
+    provider: "omo-native",
+    cwd,
+    sessionId,
+    sessionFile: nativeHandle,
+  });
+});
+
+test("a Pi record without a native handle falls back to the bare runtime session id", async () => {
+  const { cwd, write, agentRecord } = await fixture();
+  const sessionId = "01a21829-2e85-75b5-be44-a28a67e68067";
+  await write(
+    agentRecord,
+    JSON.stringify({
+      provider: "omo-native",
+      cwd,
+      runtimeInfo: { provider: "omo-native", sessionId },
+    }),
+  );
+
+  await expect(agentSessionSource.session("agent-1")).resolves.toEqual({
+    provider: "omo-native",
+    cwd,
+    sessionId,
+  });
+});
+
+/** Other providers' handles are opaque ids, not session files. */
+test("an opencode record does not turn its opaque handle into a session id", async () => {
+  const { cwd, write, agentRecord } = await fixture();
+  const handle = "ses_de574db6dffeejG8GHuqmbOxGS";
+  await write(
+    agentRecord,
+    JSON.stringify({
+      provider: "opencode",
+      cwd,
+      runtimeInfo: { provider: "opencode", sessionId: handle },
+      persistence: { provider: "opencode", sessionId: handle, nativeHandle: handle },
+    }),
+  );
+
+  await expect(agentSessionSource.session("agent-1")).resolves.toEqual({
+    provider: "opencode",
+    cwd,
+    sessionId: null,
+  });
+});
+
+test("an unparseable plugin envelope resolves to no session, as it always did", async () => {
+  const { cwd, write, agentRecord } = await fixture();
+  await write(
+    agentRecord,
+    JSON.stringify({ provider: "omo", cwd, runtimeInfo: { sessionId: 'plugin:{"broken' } }),
+  );
+
+  await expect(agentSessionSource.session("agent-1")).resolves.toEqual({
+    provider: "omo",
+    cwd,
+    sessionId: null,
+  });
 });

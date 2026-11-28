@@ -1,4 +1,5 @@
 import type { PluginHookAgent, PluginHookContext } from "@getpaseo/plugin/server";
+import type { PluginTimelineItem } from "@getpaseo/protocol/agent-types";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import type { DagRow } from "../../shared/row.js";
 
@@ -6,9 +7,18 @@ const runStore = vi.hoisted(() => ({
   row: null as DagRow | null,
 }));
 
-vi.mock("./runs.js", () => ({
-  resolveSessionId: async () => "session-current",
-  readRows: async () => (runStore.row ? [runStore.row] : []),
+vi.mock("../provider/session-source.js", () => ({
+  agentSessionSource: {
+    session: async () => ({ provider: "omo", cwd: "E:/project", sessionId: "session-current" }),
+    dagRows: async () => (runStore.row ? [runStore.row] : []),
+    appendTimeline: async (
+      agentId: string,
+      item: Omit<PluginTimelineItem, "pluginId">,
+      context: PluginHookContext,
+    ) => {
+      await context.paseo.agents.ref(agentId).timeline.append(item);
+    },
+  },
 }));
 
 import { createPublisher } from "./publisher.js";

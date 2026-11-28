@@ -1,5 +1,4 @@
 import { readdir, readFile } from "node:fs/promises";
-import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { DagRowSchema, type DagChip, type DagEdge, type DagRow } from "../../shared/row";
 import { invalidRecord } from "../dag/dag-store.js";
@@ -21,7 +20,7 @@ function text(value: unknown): string | null {
  * unparseable content is real, and reporting it as "this chat has no DAG" hides
  * a broken store behind an empty card.
  */
-async function readJson(file: string): Promise<unknown> {
+export async function readJson(file: string): Promise<unknown> {
   let body: string;
   try {
     body = await readFile(file, "utf8");
@@ -34,59 +33,6 @@ async function readJson(file: string): Promise<unknown> {
   } catch (error) {
     throw invalidRecord(basename(file), { path: file, cause: error });
   }
-}
-
-function sessionIdFromRuntime(runtimeSessionId: string): string | null {
-  const brace = runtimeSessionId.indexOf("{");
-  if (brace < 0) return null;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(runtimeSessionId.slice(brace)) as unknown;
-  } catch {
-    return null;
-  }
-  const file = (parsed as { data?: { sessionFile?: unknown } } | null)?.data?.sessionFile;
-  if (typeof file !== "string") return null;
-  const name = basename(file).replace(/\.jsonl$/i, "");
-  const underscore = name.indexOf("_");
-  return underscore >= 0 ? name.slice(underscore + 1) : name;
-}
-
-export type AgentOrigin = {
-  cwd: string | null;
-  sessionId: string | null;
-};
-
-/** Reads the daemon's agent record: its working directory and its OmO session. */
-export async function resolveAgent(agentId: string): Promise<AgentOrigin> {
-  const agentsDir = join(process.env.PASEO_HOME ?? join(homedir(), ".paseo"), "agents");
-  let groups: string[];
-  try {
-    groups = await readdir(agentsDir);
-  } catch (error) {
-    // A daemon that has never written an agent record has no directory; that is
-    // "no agents", not a failure. Anything else is a real read error.
-    if ((error as { code?: string }).code === "ENOENT") return { cwd: null, sessionId: null };
-    throw invalidRecord("agents directory", { path: agentsDir, cause: error });
-  }
-  for (const group of groups) {
-    const record = (await readJson(join(agentsDir, group, `${agentId}.json`))) as {
-      cwd?: unknown;
-      runtimeInfo?: { sessionId?: unknown };
-    } | null;
-    if (!record) continue;
-    const runtime = record.runtimeInfo?.sessionId;
-    return {
-      cwd: text(record.cwd),
-      sessionId: typeof runtime === "string" ? sessionIdFromRuntime(runtime) : null,
-    };
-  }
-  return { cwd: null, sessionId: null };
-}
-
-/** Maps a Paseo agent to the OmO session whose DAG runs belong to that chat. */
-export async function resolveSessionId(agentId: string): Promise<string | null> {
-  return (await resolveAgent(agentId)).sessionId;
 }
 
 type RawNode = {
