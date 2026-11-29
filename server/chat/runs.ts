@@ -2,7 +2,7 @@ import { readdir, readFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { DagRowSchema, type DagChip, type DagEdge, type DagRow } from "../../shared/row";
 import { invalidRecord } from "../dag/dag-store.js";
-import { dagRunsDir } from "../task-state.js";
+import { taskStateRoots } from "../task-state.js";
 
 /** Node chips beyond this are dropped from the row; the card says it truncated. */
 const MAX_NODES = 60;
@@ -148,18 +148,36 @@ function toRow(raw: unknown): DagRow | null {
   return parsed.success ? parsed.data : null;
 }
 
-/** Reads this session's DAG runs that changed at or after `sinceMs`, oldest first. */
-export async function readRows(cwd: string, sessionId: string | null, sinceMs: number): Promise<DagRow[]> {
-  const directory = dagRunsDir(cwd);
+interface StateRoot {
+  path: string;
+  strict: boolean;
+}
+
+interface DatedRow {
+  row: DagRow;
+  at: number;
+}
+
+/**
+ * The task-state trees that can hold this session's runs. Only the first — the
+ * workspace's own tree, or an explicit override — belongs to this workspace
+ * alone; the project trees are shared with every other workspace on the machine.
+ */
+async function runRoots(cwd: string): Promise<StateRoot[]> {
+  return (await taskStateRoots(cwd)).map((path, index) => ({ path, strict: index === 0 }));
+}
+
+async function readRootRows(root: StateRoot, sessionId: string | null): Promise<DatedRow[]> {
+  const directory = join(root.path, "dag", "runs");
   let files: string[];
   try {
     files = (await readdir(directory)).filter((file) => file.endsWith(".json"));
   } catch (error) {
-    // No run directory means no runs have been written for this workspace.
+    // No run directory means no runs have been written for this root.
     if ((error as { code?: string }).code === "ENOENT") return [];
     throw invalidRecord("run directory", { path: directory, cause: error });
   }
-  const dated: { row: DagRow; at: number }[] = [];
+  const dated: DatedRow[] = [];
   for (const file of files) {
     const raw = await readJson(join(directory, file));
     const owner = (raw as { parentSessionId?: unknown; rootSessionId?: unknown } | null) ?? {};
@@ -171,8 +189,39 @@ export async function readRows(cwd: string, sessionId: string | null, sinceMs: n
     // lookback it fails and then sort into an arbitrary position. A run whose
     // time is unreadable cannot be placed in the window, so it is left out.
     const at = Date.parse(row.updatedAt);
-    if (!Number.isFinite(at) || at < sinceMs) continue;
+    if (!Number.isFinite(at)) continue;
     dated.push({ row, at });
+  }
+  return dated;
+}
+
+/**
+ * Read one root. A project tree this workspace does not own is skipped when it
+ * cannot be read — a locked or torn tree in another project must not take down
+ * this workspace's chat tick — while the workspace's own tree still reports.
+ */
+async function readRoot(root: StateRoot, sessionId: string | null): Promise<DatedRow[]> {
+  if (root.strict) return readRootRows(root, sessionId);
+  try {
+    return await readRootRows(root, sessionId);
+  } catch {
+    return [];
+  }
+}
+
+/** Reads this session's DAG runs that changed at or after `sinceMs`, oldest first. */
+export async function readRows(cwd: string, sessionId: string | null, sinceMs: number): Promise<DagRow[]> {
+  const roots = await runRoots(cwd);
+  const lists = await Promise.all(roots.map((root) => readRoot(root, sessionId)));
+  // Roots are ordered workspace-first, so the first copy of a run id is the one
+  // this workspace wrote; a duplicate in a shared project tree resolves to it.
+  const seen = new Set<string>();
+  const dated: DatedRow[] = [];
+  for (const entry of lists.flat()) {
+    if (seen.has(entry.row.runId)) continue;
+    seen.add(entry.row.runId);
+    if (entry.at < sinceMs) continue;
+    dated.push(entry);
   }
   // `runId` breaks ties so runs written within the same millisecond keep one
   // order across reads instead of depending on directory listing order.

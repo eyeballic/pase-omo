@@ -25,7 +25,11 @@ async function fixture() {
   roots.push(root);
   const cwd = join(root, "project");
   const paseoHome = join(root, "paseo");
+  // Keep this machine's real OmO project trees out of the fixture: they are a
+  // read root too, and runs there would leak into every assertion below.
+  const agent = join(root, "agent");
   vi.stubEnv("PASEO_HOME", paseoHome);
+  vi.stubEnv("OMO_CODING_AGENT_DIR", agent);
   vi.stubEnv("PASEO_OMO_TASK_STATE_DIR", "");
   vi.stubEnv("OMO_HERDR_DAG_TASK_STATE_DIR", "");
 
@@ -34,9 +38,9 @@ async function fixture() {
     await writeFile(file, body);
   };
   const runsDir = join(cwd, ".omo", "senpi-task", "dag", "runs");
-  const saveRun = (file: string, record: Record<string, unknown>): Promise<void> =>
+  const saveRunIn = (directory: string, file: string, record: Record<string, unknown>): Promise<void> =>
     write(
-      join(runsDir, `${file}.json`),
+      join(directory, `${file}.json`),
       JSON.stringify({
         schemaVersion: 1,
         parentSessionId: SESSION,
@@ -46,8 +50,13 @@ async function fixture() {
         ...record,
       }),
     );
+  const saveRun = (file: string, record: Record<string, unknown>): Promise<void> =>
+    saveRunIn(runsDir, file, record);
+  const projectTree = (name: string): string => join(agent, "projects", name, "senpi-task");
+  const saveProjectRun = (name: string, file: string, record: Record<string, unknown>): Promise<void> =>
+    saveRunIn(join(projectTree(name), "dag", "runs"), file, record);
   const agentRecord = join(paseoHome, "agents", "group", "agent-1.json");
-  return { cwd, write, runsDir, saveRun, agentRecord };
+  return { cwd, write, runsDir, saveRun, projectTree, saveProjectRun, agentRecord };
 }
 
 test("a run file that cannot be parsed is a visible error, not an empty chat", async () => {
@@ -62,6 +71,70 @@ test("a workspace that has never written a run reads as no runs", async () => {
   const { cwd } = await fixture();
 
   await expect(readRows(cwd, SESSION, 0)).resolves.toEqual([]);
+});
+
+/**
+ * OmO 5.x writes runs under the agent directory, not the checkout, so a chat
+ * that read only `.omo/senpi-task` never drew a run the board already listed.
+ */
+test("runs from the workspace tree and a project tree merge for one session", async () => {
+  const { cwd, saveRun, saveProjectRun } = await fixture();
+  await saveRun("local", { runId: "dag_local" });
+  await saveProjectRun("proj", "remote", { runId: "dag_remote" });
+
+  const rows = await readRows(cwd, SESSION, 0);
+
+  expect(rows.map((row) => row.runId)).toEqual(["dag_local", "dag_remote"]);
+});
+
+test("a run id recorded in both trees resolves once, to the workspace copy", async () => {
+  const { cwd, saveRun, saveProjectRun } = await fixture();
+  await saveRun("dup", { runId: "dag_dup", name: "workspace copy" });
+  await saveProjectRun("proj", "dup", { runId: "dag_dup", name: "project copy" });
+
+  const rows = await readRows(cwd, SESSION, 0);
+
+  expect(rows.map((row) => row.runId)).toEqual(["dag_dup"]);
+  expect(rows[0]?.name).toBe("workspace copy");
+});
+
+test("another workspace's project runs stay out of this chat", async () => {
+  const { cwd, saveRun, saveProjectRun } = await fixture();
+  await saveRun("mine", { runId: "dag_mine" });
+  await saveProjectRun("other", "foreign", { runId: "dag_foreign", parentSessionId: "sess-2" });
+
+  const rows = await readRows(cwd, SESSION, 0);
+
+  expect(rows.map((row) => row.runId)).toEqual(["dag_mine"]);
+});
+
+test("a project tree with no runs directory is benign", async () => {
+  const { cwd, saveRun, projectTree } = await fixture();
+  await mkdir(join(projectTree("empty"), "tasks"), { recursive: true });
+  await saveRun("mine", { runId: "dag_mine" });
+
+  const rows = await readRows(cwd, SESSION, 0);
+
+  expect(rows.map((row) => row.runId)).toEqual(["dag_mine"]);
+});
+
+test("an unreadable project tree is skipped, not fatal to the chat tick", async () => {
+  const { cwd, write, saveRun, projectTree } = await fixture();
+  await write(join(projectTree("torn"), "dag", "runs", "dag_torn.json"), '{"schemaVersion":1');
+  await saveRun("mine", { runId: "dag_mine" });
+
+  const rows = await readRows(cwd, SESSION, 0);
+
+  expect(rows.map((row) => row.runId)).toEqual(["dag_mine"]);
+});
+
+test("the workspace tree still reports even when a project tree is also broken", async () => {
+  const { cwd, write, runsDir, projectTree } = await fixture();
+  const file = join(runsDir, "dag_torn.json");
+  await write(file, '{"schemaVersion":1');
+  await write(join(projectTree("torn"), "dag", "runs", "dag_torn.json"), '{"schemaVersion":1');
+
+  await expect(readRows(cwd, SESSION, 0)).rejects.toMatchObject({ code: "PASEO_INVALID_RECORD", path: file });
 });
 
 test("a run whose timestamp cannot be read stays out of the lookback window", async () => {
