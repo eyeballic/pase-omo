@@ -1,11 +1,13 @@
-import { afterEach, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   applyOmoUpdate,
   awaitOmoUpdateJob,
   omoUpdateJob,
+  omoUpdateStatus,
   resetOmoUpdateJob,
   runOmoUpdateJob,
+  runningAgentCount,
 } from "./update.js";
 import { OmoSessionRegistry, type LiveOmoSession } from "./session-registry.js";
 import type { OmoUpdateJob } from "../../shared/update.js";
@@ -26,6 +28,7 @@ import type { OmoUpdateJob } from "../../shared/update.js";
 
 afterEach(() => {
   resetOmoUpdateJob();
+  vi.unstubAllGlobals();
 });
 
 function fakeSession(id: string, log: string[], failOn?: "suspend" | "resume"): LiveOmoSession {
@@ -216,4 +219,155 @@ it("keeps a defect inside the job instead of leaving the button spinning", async
   const job = omoUpdateJob();
   expect(job?.phase).toBe("failed");
   expect(job?.failures.join(" ")).toContain("not even a promise");
+});
+
+/** A handler context shaped like the daemon's, holding only what the gate reads. */
+function agentsContext(statuses: readonly string[]): unknown {
+  return {
+    paseo: {
+      agents: {
+        list: async () => ({
+          entries: statuses.map((status) => ({ agent: { id: `agent-${status}`, status } })),
+        }),
+      },
+    },
+  };
+}
+
+describe("install gate", () => {
+  it("refuses the install while an agent is running and touches no session", async () => {
+    const log: string[] = [];
+    const job = newJob(true);
+
+    await runOmoUpdateJob(
+      { install: true },
+      job,
+      {
+        registry: registryOf([fakeSession("a", log)]),
+        runInstall: async () => {
+          log.push("install");
+        },
+        readVersion: async () => "5.0.0-0.beta.63",
+      },
+      agentsContext(["running"]),
+    );
+
+    expect(log).toEqual([]);
+    expect(job).toMatchObject({ suspended: 0, resumed: 0, version: null, phase: "failed" });
+    expect(job.blockedReason).toContain("1개");
+    expect(job.finishedAt).not.toBeNull();
+  });
+
+  it("counts a starting agent the same as a running one", async () => {
+    const log: string[] = [];
+    const job = newJob(true);
+
+    await runOmoUpdateJob(
+      { install: true },
+      job,
+      { registry: registryOf([fakeSession("a", log)]), runInstall: async () => {
+        log.push("install");
+      } },
+      agentsContext(["idle", "initializing"]),
+    );
+
+    expect(log).toEqual([]);
+    expect(job.phase).toBe("failed");
+    expect(job.blockedReason).toContain("1개");
+  });
+
+  it("keeps the suspend, install and resume order when every agent is idle", async () => {
+    const log: string[] = [];
+    const job = newJob(true);
+
+    await runOmoUpdateJob(
+      { install: true },
+      job,
+      {
+        registry: registryOf([fakeSession("a", log), fakeSession("b", log)]),
+        runInstall: async () => {
+          log.push("install");
+        },
+        readVersion: async () => "5.0.0-0.beta.63",
+      },
+      agentsContext(["idle", "closed"]),
+    );
+
+    expect(log).toEqual(["suspend:a", "suspend:b", "install", "resume:a", "resume:b"]);
+    expect(job.phase).toBe("done");
+    expect(job.blockedReason).toBeUndefined();
+    expect(job.version).toBe("5.0.0-0.beta.63");
+  });
+
+  it("still restarts sessions on a restart-only run while agents are live", async () => {
+    const log: string[] = [];
+    const job = newJob(false);
+
+    await runOmoUpdateJob(
+      { install: false },
+      job,
+      {
+        registry: registryOf([fakeSession("a", log)]),
+        runInstall: async () => {
+          log.push("install");
+        },
+        readVersion: async () => null,
+      },
+      agentsContext(["running"]),
+    );
+
+    expect(log).toEqual(["suspend:a", "resume:a"]);
+    expect(job.phase).toBe("done");
+  });
+
+  it("ends the job the button started with the gate's own reason", async () => {
+    const log: string[] = [];
+
+    const started = await applyOmoUpdate({ install: true }, agentsContext(["running"]), {
+      registry: registryOf([fakeSession("a", log)]),
+      runInstall: async () => {
+        log.push("install");
+      },
+      readVersion: async () => null,
+    });
+    expect(started.started).toBe(true);
+
+    await awaitOmoUpdateJob();
+
+    expect(log).toEqual([]);
+    expect(omoUpdateJob()).toMatchObject({ phase: "failed", suspended: 0, resumed: 0 });
+    expect(omoUpdateJob()?.blockedReason).toContain("1개");
+  });
+});
+
+describe("runningAgents reporting", () => {
+  it("answers the status call with the number of live agents", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        throw new Error("offline");
+      }),
+    );
+
+    const payload = await omoUpdateStatus({}, agentsContext(["running", "initializing", "idle"]), registryOf([]));
+
+    expect(payload.runningAgents).toBe(2);
+  });
+
+  it("answers 0 when there is no handler context to ask", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        throw new Error("offline");
+      }),
+    );
+
+    expect((await omoUpdateStatus({}, null, registryOf([]))).runningAgents).toBe(0);
+  });
+
+  it("reads both list shapes and ignores an entry that names no status", () => {
+    expect(runningAgentCount([{ status: "running" }, { agent: { status: "running" } }, { status: "idle" }])).toBe(2);
+    expect(runningAgentCount({ agents: [{ status: "running" }, {}] })).toBe(1);
+    expect(runningAgentCount(undefined)).toBe(0);
+  });
 });

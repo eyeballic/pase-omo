@@ -28,9 +28,16 @@ function usePendingApprovalQuery(agentId: string | null, enabled: boolean) {
   });
 }
 
-/** Small badge-facing hook: true while this agent has at least one pending OmO UI request. */
-export function useHasPendingApproval(agentId: string | null): boolean {
-  const query = usePendingApprovalQuery(agentId, true);
+/**
+ * Small badge-facing hook: true while this agent has at least one pending OmO
+ * UI request.
+ *
+ * `enabled` is false for a provider that never sends UI requests, which leaves
+ * the one-second poll unarmed instead of asking a question that can only be
+ * answered with nothing.
+ */
+export function useHasPendingApproval(agentId: string | null, enabled = true): boolean {
+  const query = usePendingApprovalQuery(agentId, enabled);
   return (query.data?.requests.length ?? 0) > 0;
 }
 

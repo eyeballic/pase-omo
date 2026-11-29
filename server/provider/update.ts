@@ -167,9 +167,63 @@ export function isOmoUpdateJobRunning(job: OmoUpdateJob | null): boolean {
   return job !== null && ACTIVE_PHASES.has(job.phase);
 }
 
+/**
+ * Statuses that mean the agent has a live process right now. The protocol's
+ * agent status enum is `error | initializing | idle | running | closed`, so
+ * `initializing` is the starting state and there is no separate `starting`.
+ * `idle` is deliberately absent: an idle agent holds no turn, which is exactly
+ * the state the update asks for.
+ */
+const LIVE_AGENT_STATUSES: ReadonlySet<string> = new Set(["running", "initializing"]);
+
+/**
+ * How many entries of an `agents.list()` payload are live.
+ *
+ * The typed answer is `{ entries: [{ agent }] }`, but the entry shape has
+ * varied by daemon version the same way `workspaces.list()` has, so accept an
+ * array or an `{ agents }` alias and unwrap `{ agent }` once, here.
+ */
+export function runningAgentCount(payload: unknown): number {
+  const record = (payload ?? {}) as { entries?: readonly unknown[]; agents?: readonly unknown[] };
+  const items: readonly unknown[] = Array.isArray(payload) ? payload : (record.entries ?? record.agents ?? []);
+  let count = 0;
+  for (const item of items) {
+    const candidate = (item as { agent?: unknown })?.agent ?? item;
+    const status = (candidate as { status?: unknown } | null)?.status;
+    if (typeof status === "string" && LIVE_AGENT_STATUSES.has(status)) count += 1;
+  }
+  return count;
+}
+
+/**
+ * Live agents across every provider, asked of the daemon through the handler
+ * context.
+ *
+ * A missing `paseo` (a test, or a host that passes none) and a failed listing
+ * both answer 0, which is today's behaviour: the gate exists to protect agents,
+ * not to make an update impossible when the listing cannot be read.
+ */
+export async function countRunningAgents(context: unknown): Promise<number> {
+  const agents = (context as { paseo?: { agents?: { list?: () => Promise<unknown> } } } | null)?.paseo
+    ?.agents;
+  const list = agents?.list;
+  if (agents === undefined || typeof list !== "function") return 0;
+  try {
+    return runningAgentCount(await list.call(agents));
+  } catch {
+    return 0;
+  }
+}
+
+/** What a blocked install tells the user; the button renders it verbatim. */
+export function blockedInstallReason(runningAgents: number): string {
+  const agents = `${runningAgents}개`;
+  return `설치를 시작하지 않았습니다 — 실행 중인 에이전트가 ${agents} 있습니다. 모두 유휴 상태가 된 뒤 다시 시도하세요.`;
+}
+
 export async function omoUpdateStatus(
   _input: Record<string, never>,
-  _context: unknown,
+  context: unknown,
   registry: OmoSessionRegistry = omoSessionRegistry,
 ): Promise<OmoUpdateStatusPayload> {
   const installedVersion = await installedOmoVersion();
@@ -186,6 +240,7 @@ export async function omoUpdateStatus(
     updateAvailable:
       installedVersion !== null && availableVersion !== null && installedVersion !== availableVersion,
     liveSessions: registry.list().length,
+    runningAgents: await countRunningAgents(context),
     installCommand: installCommandLine(),
     error,
     job: omoUpdateJob(),
@@ -200,6 +255,11 @@ export async function omoUpdateStatus(
  * old code loaded and race the installer over the files it replaces. Resume runs
  * for every suspended session even when the install failed, so a failed update
  * never leaves a session without a process.
+ *
+ * Installing is gated on every Paseo agent being idle, not just OmO's own: the
+ * installer rewrites a global package that any provider's agent may be running
+ * from. The gate runs before the first suspension, so a refused install touches
+ * nothing, and a restart-only run (`install: false`) is not gated.
  */
 export interface ApplyOmoUpdateDeps {
   registry?: OmoSessionRegistry;
@@ -212,12 +272,23 @@ export async function runOmoUpdateJob(
   input: ApplyOmoUpdateInput,
   job: OmoUpdateJob,
   deps: ApplyOmoUpdateDeps = {},
+  context: unknown = null,
 ): Promise<void> {
   const registry = deps.registry ?? omoSessionRegistry;
   const install = deps.runInstall ?? runInstall;
   const readVersion = deps.readVersion ?? installedOmoVersion;
   const sessions = registry.list();
   job.total = sessions.length;
+
+  if (input.install) {
+    const runningAgents = await countRunningAgents(context);
+    if (runningAgents > 0) {
+      job.blockedReason = blockedInstallReason(runningAgents);
+      job.phase = "failed";
+      job.finishedAt = new Date().toISOString();
+      return;
+    }
+  }
 
   const suspended = [];
   for (const session of sessions) {
@@ -267,7 +338,7 @@ export async function runOmoUpdateJob(
  */
 export async function applyOmoUpdate(
   input: ApplyOmoUpdateInput,
-  _context: unknown,
+  context: unknown,
   deps: ApplyOmoUpdateDeps = {},
 ): Promise<ApplyOmoUpdatePayload> {
   if (isOmoUpdateJobRunning(currentJob) && currentJob !== null) {
@@ -287,7 +358,7 @@ export async function applyOmoUpdate(
     finishedAt: null,
   };
   currentJob = job;
-  runningJob = runOmoUpdateJob(input, job, deps).catch((error: unknown) => {
+  runningJob = runOmoUpdateJob(input, job, deps, context).catch((error: unknown) => {
     // A throw here is a defect rather than a session failure, but the button
     // still has to stop saying "working".
     job.failures.push(`update job failed — ${describe(error)}`);

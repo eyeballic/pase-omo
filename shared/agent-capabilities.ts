@@ -6,13 +6,15 @@
  * to contain "omo". Listing capabilities per provider id makes support a
  * decision: adding a provider here is how it becomes part of a surface.
  */
-export type AgentCapability = "dag" | "todoCard";
+export type AgentCapability = "dag" | "todoCard" | "approvalsPanel";
 
 const CAPABILITIES: Readonly<Record<string, readonly AgentCapability[]>> = {
-  /** The bundled OmO provider: runs and the todo card come from its live session. */
-  omo: ["dag", "todoCard"],
+  /** The bundled OmO provider: runs and the todo card come from its live session,
+   * and its UI requests are what the approvals panel polls for. */
+  omo: ["dag", "todoCard", "approvalsPanel"],
   /** Paseo's built-in Pi provider. Its session file is read the same way, but
-   * nothing produces a todo card for it yet. */
+   * nothing produces a todo card for it yet, and it answers through the host's
+   * native permission cards rather than OmO UI requests. */
   "omo-native": ["dag"],
 };
 
