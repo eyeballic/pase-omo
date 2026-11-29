@@ -1,6 +1,6 @@
 import type { RpcInput } from "@getpaseo/plugin";
 import type { DagRow, activeRunsRpc } from "../../shared/row";
-import { readRows, resolveAgent } from "./runs";
+import { agentSessionSource } from "../provider/session-source";
 
 /** Runs older than this never reach the pill, even when they are the newest on disk. */
 const WINDOW_MS = 6 * 60 * 60 * 1000;
@@ -29,11 +29,11 @@ function announceOnce(agentId: string, line: string): void {
 }
 
 export async function activeRuns({ agentId }: RpcInput<typeof activeRunsRpc>): Promise<{ rows: DagRow[] }> {
-  const origin = await resolveAgent(agentId);
+  const origin = await agentSessionSource.session(agentId);
   // No resolved OmO session means no runs can be attributed to this chat; other
   // chats in the same directory must not borrow each other's graphs.
   if (!origin.cwd || !origin.sessionId) return { rows: [] };
-  const rows = (await readRows(origin.cwd, origin.sessionId, Date.now() - WINDOW_MS)).slice(-MAX_ROWS);
+  const rows = (await agentSessionSource.dagRows(origin, Date.now() - WINDOW_MS)).slice(-MAX_ROWS);
   announceOnce(agentId, `[omo-dag-chat] pill query agent=${agentId} cwd=${origin.cwd} rows=${rows.length}`);
   return { rows };
 }

@@ -1,6 +1,8 @@
 import type { PluginHookAgent, PluginHookContext } from "@getpaseo/plugin/server";
 
+import { supportsCapability } from "../../shared/agent-capabilities.js";
 import { TODO_ROW_KIND, TODO_ROW_VERSION, toTodoRow } from "../../shared/todo.js";
+import { agentSessionSource } from "./session-source.js";
 import type { OmoSessionRegistry } from "./session-registry.js";
 
 /**
@@ -16,18 +18,22 @@ export async function publishTodoCard(
   agent: PluginHookAgent,
   context: PluginHookContext,
 ): Promise<void> {
-  if (!agent.provider.toLowerCase().includes("omo")) return;
+  if (!supportsCapability(agent.provider, "todoCard")) return;
   const session = await registry.forAgent(agent.id, context);
   const card = session.takeTodoCard();
   if (card === undefined) return;
   const data = toTodoRow(card.items, "complete");
   if (data === null) return;
-  await context.paseo.agents.ref(agent.id).timeline.append({
-    type: "plugin",
-    id: card.id,
-    kind: TODO_ROW_KIND,
-    version: TODO_ROW_VERSION,
-    data,
-  });
+  await agentSessionSource.appendTimeline(
+    agent.id,
+    {
+      type: "plugin",
+      id: card.id,
+      kind: TODO_ROW_KIND,
+      version: TODO_ROW_VERSION,
+      data,
+    },
+    context,
+  );
   await session.acknowledgeTodoCard(card.items);
 }

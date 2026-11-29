@@ -9,8 +9,16 @@ import {
   type AgentDagSnapshotPayload,
   type DagRow,
 } from "../../shared/row";
-import { getDagSnapshot } from "../dag/dag-store.js";
-import { readRows, resolveAgent, resolveSessionId } from "./runs";
+import { supportsCapability } from "../../shared/agent-capabilities.js";
+import {
+  SUBAGENT_CARD_KIND,
+  SUBAGENT_CARD_VERSION,
+  subagentCardSignature,
+  type SubagentCard,
+} from "../../shared/subagent-card.js";
+import { agentSessionSource, type AgentOrigin } from "../provider/session-source.js";
+import { subagentCards } from "../provider/subagent-card.js";
+import { readTaskRecords } from "../provider/task-watch.js";
 
 /** Disk polling cadence while a turn is running. */
 const POLL_INTERVAL_MS = 1500;
@@ -24,7 +32,8 @@ type Watch = {
   grace: ReturnType<typeof setTimeout> | null;
   /** Freshest hook context; every lifecycle event refreshes it. */
   context: PluginHookContext;
-  sessionId: string | null;
+  /** The agent's session, latched once resolved so a tick does not rescan records. */
+  origin: AgentOrigin | null;
   /** Whether the "still unresolved" line was already written for this watch. */
   announced: boolean;
   since: number;
@@ -34,6 +43,15 @@ type Watch = {
   ended: boolean;
   /** Newest row seen by a tick, drawn if the watch retires before it settles. */
   latest: DagRow | null;
+  /**
+   * Last published subagent-card fingerprint per task id, so an unchanged child
+   * is not reappended on every 1.5 s tick. Per watch: the daemon collapses a
+   * repeated plugin id onto one card, so re-sending after a new watch starts is
+   * an in-place update rather than a duplicate.
+   */
+  subagentSignatures: Map<string, string>;
+  /** Whether a task-read/append failure was already reported for this watch. */
+  subagentFailed: boolean;
   /** The tick currently reading the run store, so a caller can wait it out. */
   inFlight: Promise<void> | null;
   /** The agent this watch follows, so a flush can read without a hook event. */
@@ -65,19 +83,18 @@ export type Publisher = {
 export async function agentDagSnapshot(
   { agentId }: RpcInput<typeof agentDagSnapshotRpc>,
 ): Promise<AgentDagSnapshotPayload> {
-  const origin = await resolveAgent(agentId);
-  if (!origin.cwd || !origin.sessionId) return { sessionId: null, runs: [], tasks: [] };
-  return getDagSnapshot({ cwd: origin.cwd, sessionId: origin.sessionId });
+  return agentSessionSource.dagSnapshot(agentId);
 }
 
 export function createPublisher(): Publisher {
   const watches = new Map<string, Watch>();
   /**
-   * Runs already drawn, for the publisher's lifetime. Timeline append is
-   * append-only - there is no update - so a run drawn twice is two cards in the
-   * conversation, and a ten-node run redrawn on every state change walks the
-   * live card off the top of a phone screen. Session id is part of the key so a
-   * reused agent/run id cannot suppress a different run.
+   * Runs already drawn, for the publisher's lifetime. The daemon collapses two
+   * plugin items that share a `${pluginId}/${id}` identity onto the latest one,
+   * so re-appending a row updates its card in place instead of adding another -
+   * but every redundant append still costs a write, and the dedupe also keeps a
+   * retired-then-restarted watch from resending history. Session id is part of
+   * the key so a reused agent/run id cannot suppress a different run.
    */
   const published = new Set<string>();
   let disposed = false;
@@ -93,7 +110,7 @@ export function createPublisher(): Publisher {
       timer: null,
       grace: null,
       context,
-      sessionId: null,
+      origin: null,
       announced: false,
       since: Date.now() - LOOKBACK_MS,
       ticking: false,
@@ -103,6 +120,8 @@ export function createPublisher(): Publisher {
       inFlight: null,
       agent,
       primed: false,
+      subagentSignatures: new Map(),
+      subagentFailed: false,
     };
     watches.set(agent.id, created);
     return created;
@@ -114,22 +133,23 @@ export function createPublisher(): Publisher {
     if (watch.ticking) return;
     watch.ticking = true;
     try {
-      if (watch.sessionId === null) {
+      if (watch.origin === null) {
         // The daemon writes an agent's runtime session record after the agent
         // exists, so the first lookup of a fresh chat can legitimately miss.
         // Latching that miss would disable publishing for that agent's whole
         // lifetime, so the lookup is retried until it answers; only the log
         // line is suppressed after the first miss.
-        watch.sessionId = await resolveSessionId(agent.id);
-        if (watch.sessionId !== null || !watch.announced) {
+        const origin = await agentSessionSource.session(agent.id);
+        if (origin.sessionId !== null) watch.origin = origin;
+        if (watch.origin !== null || !watch.announced) {
           watch.announced = true;
-          console.log(`[omo-dag-chat] agent ${agent.id} cwd=${agent.cwd} session=${watch.sessionId ?? "unresolved"}`);
+          console.log(`[omo-dag-chat] agent ${agent.id} cwd=${agent.cwd} session=${origin.sessionId ?? "unresolved"}`);
         }
       }
       // Without a resolved session the runs on disk cannot be attributed to this
       // chat, so nothing is published rather than publishing a neighbour's graph.
-      if (watch.sessionId === null) return;
-      const rows = await readRows(agent.cwd, watch.sessionId, watch.since);
+      if (watch.origin === null) return;
+      const rows = await agentSessionSource.dagRows(watch.origin, watch.since);
       // Teardown happens while this is awaiting: the host can dispose the
       // publisher, and the grace window can retire this watch. Either way these
       // rows belong to whatever comes next, not to this tick.
@@ -152,6 +172,7 @@ export function createPublisher(): Publisher {
       }
       watch.primed = true;
       watch.failed = false;
+      await publishSubagents(agent.id, watch);
     } catch (error) {
       // Report the first failure of a streak only: the poller retries every tick.
       if (!watch.failed) console.error("[omo-dag-chat] publish failed", error);
@@ -162,7 +183,7 @@ export function createPublisher(): Publisher {
   };
 
   const publicationKey = (agentId: string, watch: Watch, row: DagRow): string =>
-    JSON.stringify([agentId, watch.sessionId, row.runId]);
+    JSON.stringify([agentId, watch.origin?.sessionId ?? null, row.runId]);
 
   /** Records a run as drawn without drawing it: history this chat did not watch. */
   const suppress = (agentId: string, watch: Watch, row: DagRow): void => {
@@ -175,19 +196,62 @@ export function createPublisher(): Publisher {
     if (published.has(key)) return;
     published.add(key);
     try {
-      await watch.context.paseo.agents.ref(agentId).timeline.append({
-        type: "plugin",
-        id: `dag-${row.runId}`,
-        kind: DAG_ROW_KIND,
-        version: DAG_ROW_VERSION,
-        data: row,
-      });
+      await agentSessionSource.appendTimeline(
+        agentId,
+        {
+          type: "plugin",
+          id: `dag-${row.runId}`,
+          kind: DAG_ROW_KIND,
+          version: DAG_ROW_VERSION,
+          data: row,
+        },
+        watch.context,
+      );
       console.log(`[omo-dag-chat] published ${row.runId} ${row.completed}/${row.total} ${row.status}`);
     } catch (error) {
       // Let the next tick try again rather than losing the card to one failed
       // append.
       published.delete(key);
       throw error;
+    }
+  };
+
+  /**
+   * Draws or refreshes one card per `task()` child of this session.
+   *
+   * Runs inside the tick's try/catch by its own guard: a task record that
+   * cannot be read or a card that cannot be appended is logged and retried on
+   * the next tick, exactly like a DAG row, and never suppresses the DAG path.
+   */
+  const publishSubagents = async (agentId: string, watch: Watch): Promise<void> => {
+    const origin = watch.origin;
+    if (origin === null || origin.cwd === null || origin.sessionId === null) return;
+    try {
+      const records = await readTaskRecords(origin.cwd, origin.sessionId);
+      if (disposed || watch.ended) return;
+      for (const { card, id } of subagentCards(records)) {
+        const signature = subagentCardSignature(card);
+        if (watch.subagentSignatures.get(card.taskId) === signature) continue;
+        await agentSessionSource.appendTimeline(
+          agentId,
+          {
+            type: "plugin",
+            id,
+            kind: SUBAGENT_CARD_KIND,
+            version: SUBAGENT_CARD_VERSION,
+            data: card,
+          },
+          watch.context,
+        );
+        // Recorded only after the append landed, so a failed write is retried.
+        watch.subagentSignatures.set(card.taskId, signature);
+        console.log(`[omo-subagent] published ${card.taskId} ${card.status}${card.stale ? " (stale)" : ""}`);
+        if (disposed || watch.ended) return;
+      }
+      watch.subagentFailed = false;
+    } catch (error) {
+      if (!watch.subagentFailed) console.error("[omo-subagent] publish failed", error);
+      watch.subagentFailed = true;
     }
   };
 
@@ -243,7 +307,7 @@ export function createPublisher(): Publisher {
     async onTurnStarted(agent, context) {
       if (disposed) return;
       console.log(`[omo-dag-chat] turn_started ${agent.id} provider=${agent.provider}`);
-      if (!agent.provider.toLowerCase().includes("omo")) return;
+      if (!supportsCapability(agent.provider, "dag")) return;
       const watch = watchOf(agent, context);
       if (watch.grace !== null) {
         clearTimeout(watch.grace);
@@ -260,7 +324,7 @@ export function createPublisher(): Publisher {
     async onTurnEnded(agent, context) {
       if (disposed) return;
       console.log(`[omo-dag-chat] turn_ended ${agent.id} provider=${agent.provider}`);
-      if (!agent.provider.toLowerCase().includes("omo")) return;
+      if (!supportsCapability(agent.provider, "dag")) return;
       // A turn that ends without a prior start still publishes: the plugin may
       // have been installed mid-turn.
       await tick(agent, context);

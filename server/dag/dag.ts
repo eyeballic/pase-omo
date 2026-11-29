@@ -6,11 +6,11 @@ import {
   type DagSnapshotPayload,
 } from "../../shared/dag.js";
 import { locateDagRpc, type LocateDagPayload } from "../../shared/navigate.js";
-import { resolveAgent } from "../chat/runs.js";
-import { getDagSnapshot, listDagSessions, locateDagDestination } from "./dag-store.js";
+import { agentSessionSource } from "../provider/session-source.js";
+import { getDagSnapshot } from "./dag-store.js";
 
 export async function listSessions(input: RpcInput<typeof listSessionsRpc>): Promise<DagSessionsPayload> {
-  return { sessions: await listDagSessions({ cwd: input.cwd }) };
+  return { sessions: await agentSessionSource.listSessions(input.cwd) };
 }
 
 export async function getSnapshot(input: RpcInput<typeof getSnapshotRpc>): Promise<DagSnapshotPayload> {
@@ -25,20 +25,5 @@ export async function getSnapshot(input: RpcInput<typeof getSnapshotRpc>): Promi
  * ownership from there.
  */
 export async function locateDag(input: RpcInput<typeof locateDagRpc>): Promise<LocateDagPayload> {
-  let cwd = input.cwd;
-  let sessionId = input.sessionId;
-  if (input.agentId !== undefined && (cwd === undefined || sessionId === undefined)) {
-    const origin = await resolveAgent(input.agentId);
-    cwd = cwd ?? origin.cwd ?? undefined;
-    sessionId = sessionId ?? origin.sessionId ?? undefined;
-  }
-  if (cwd === undefined) {
-    return { destination: null, reason: "This conversation has no recorded OmO workspace yet." };
-  }
-  return locateDagDestination({
-    cwd,
-    ...(sessionId === undefined ? {} : { sessionId }),
-    ...(input.runId === undefined ? {} : { runId: input.runId }),
-    ...(input.taskId === undefined ? {} : { taskId: input.taskId }),
-  });
+  return agentSessionSource.locate(input);
 }

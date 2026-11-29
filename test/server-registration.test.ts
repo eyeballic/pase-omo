@@ -1,6 +1,6 @@
 import { existsSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import contribute from "../index.server.js";
 import { createOmoProvider } from "../server/provider/provider.js";
 import type { WorkerManager } from "../server/workers/worker-manager.js";
@@ -8,8 +8,34 @@ import { getWorkerManager, setWorkerManager } from "../server/workers/workers.js
 import { duplicates, recordingServer } from "./recording.js";
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   setWorkerManager(null);
 });
+
+const RPC_NAMES = [
+  // The approval pair lets the plugin's own popup read and answer a pending
+  // OmO confirm/select/question instead of leaving it to the host prompt.
+  "approval.pending",
+  "approval.respond",
+  "dag.active",
+  // The agent-side panel resolves its own session's snapshot through this
+  // one; without it registered the panel beside an agent stays empty.
+  "dag.agent-snapshot",
+  // "Open in OmO DAG" resolves its destination here rather than in the
+  // client, because only the daemon can walk a child session to its owner.
+  "dag.locate",
+  "dag.projects",
+  "dag.sessions",
+  "dag.snapshot",
+  // Pausing every OmO session, replacing the CLI and resuming them is one
+  // daemon-side action because only the daemon holds the live sessions.
+  "update.apply",
+  "update.status",
+  "workers.cancel",
+  "workers.get",
+  "workers.launch",
+  "workers.list",
+];
 
 /**
  * C2 - every RPC the four originals served must be served once by the merged
@@ -20,30 +46,7 @@ describe("unified server registrations", () => {
     const { ctx, rec } = recordingServer();
     contribute(ctx as never);
 
-    expect([...rec.handlers].sort()).toEqual([
-      // The approval pair lets the plugin's own popup read and answer a pending
-      // OmO confirm/select/question instead of leaving it to the host prompt.
-      "approval.pending",
-      "approval.respond",
-      "dag.active",
-      // The agent-side panel resolves its own session's snapshot through this
-      // one; without it registered the panel beside an agent stays empty.
-      "dag.agent-snapshot",
-      // "Open in OmO DAG" resolves its destination here rather than in the
-      // client, because only the daemon can walk a child session to its owner.
-      "dag.locate",
-      "dag.projects",
-      "dag.sessions",
-      "dag.snapshot",
-      // Pausing every OmO session, replacing the CLI and resuming them is one
-      // daemon-side action because only the daemon holds the live sessions.
-      "update.apply",
-      "update.status",
-      "workers.cancel",
-      "workers.get",
-      "workers.launch",
-      "workers.list",
-    ]);
+    expect([...rec.handlers].sort()).toEqual(RPC_NAMES);
     expect(duplicates(rec.handlers)).toEqual([]);
   });
 
@@ -51,6 +54,16 @@ describe("unified server registrations", () => {
     const { ctx, rec } = recordingServer();
     contribute(ctx as never);
     expect(rec.providers).toBe(1);
+  });
+
+  it("leaves every RPC and hook registered when the OmO provider is off", () => {
+    vi.stubEnv("PASEO_OMO_PROVIDER", "off");
+    const { ctx, rec } = recordingServer();
+    contribute(ctx as never);
+
+    expect(rec.providers).toBe(0);
+    expect([...rec.handlers].sort()).toEqual(RPC_NAMES);
+    expect([...rec.events].sort()).toEqual(["agent.turn_ended", "agent.turn_started"]);
   });
 
   it("ships the provider icon asset it registers", () => {

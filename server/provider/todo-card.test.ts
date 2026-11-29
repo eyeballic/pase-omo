@@ -50,6 +50,17 @@ test("ignores agents that are not OmO sessions", async () => {
   expect(append).not.toHaveBeenCalled();
 });
 
+test("skips a Pi agent by capability instead of failing to find a live session", async () => {
+  const { append, registry, context } = harness({ id: "todo-x", items });
+  await expect(
+    publishTodoCard(registry, { id: "x", provider: "omo-native" } as never, context as never),
+  ).resolves.toBeUndefined();
+  // Pi has no live OmO session to take a card from; asking for one would throw
+  // `No live OmO session` on every turn.
+  expect(registry.forAgent).not.toHaveBeenCalled();
+  expect(append).not.toHaveBeenCalled();
+});
+
 test("retains an unpublished card across a failed append and an unchanged turn", async () => {
   // Exercise real session state without starting an OmO child.
   const session: OmoSession = Object.create(OmoSession.prototype);

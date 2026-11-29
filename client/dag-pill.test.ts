@@ -1,6 +1,6 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { contributeDagPill, listedAgents } from "./dag-pill.js";
+import { contributeDagPill, isOmoAgent, listedAgents } from "./dag-pill.js";
 import type { DagRow } from "../shared/row.js";
 
 /**
@@ -31,8 +31,8 @@ let rpcCalls: number;
 let unsubscribed: number;
 let rpcFails: boolean;
 
-function stubClient(): PluginClientContext {
-  const agent = { id: "agent-1", provider: "omo", workspaceId: "wks-1" };
+function stubClient(provider = "omo"): PluginClientContext {
+  const agent = { id: "agent-1", provider, workspaceId: "wks-1" };
   return {
     addComposerPill: () => ({ update: () => {}, remove: () => {} }),
     rpc: async () => {
@@ -81,6 +81,22 @@ it("normalizes pill registration data without exposing provider-local runtime pa
 
 afterEach(() => {
   vi.useRealTimers();
+});
+
+it("treats both OmO providers as DAG-capable, and nothing else", () => {
+  expect(isOmoAgent({ id: "a", provider: "omo" })).toBe(true);
+  expect(isOmoAgent({ id: "b", provider: "omo-native" })).toBe(true);
+  // The substring check this replaces would also have accepted this one.
+  expect(isOmoAgent({ id: "c", provider: "omox" })).toBe(false);
+  expect(isOmoAgent({ id: "d", provider: "claude" })).toBe(false);
+  expect(isOmoAgent({ id: "e", provider: null })).toBe(false);
+});
+
+it("registers a pill for an omo-native agent instead of skipping it", async () => {
+  const dispose = contributeDagPill(stubClient("omo-native"));
+  await vi.advanceTimersByTimeAsync(0);
+  expect(rpcCalls).toBe(1);
+  dispose();
 });
 
 it("keeps refreshing a running DAG that produces no agent updates", async () => {

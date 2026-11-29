@@ -2,6 +2,7 @@ import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import type { ProviderEvent } from "@getpaseo/plugin/server/provider";
+import { taskStateRoots } from "../task-state.js";
 
 /**
  * `task()` runs, surfaced as the child sessions Paseo already knows how to draw.
@@ -19,7 +20,20 @@ import type { ProviderEvent } from "@getpaseo/plugin/server/provider";
  * afterwards - is tested without a clock or a disk.
  */
 
-export const TASKS_DIR_SEGMENTS = [".omo", "senpi-task", "tasks"] as const;
+export interface TaskModelRef {
+  provider?: string;
+  model_id?: string;
+  /** The label; two records can show the same model under different displays. */
+  display?: string;
+}
+
+export interface TaskRunStats {
+  turns?: number;
+  tool_calls?: number;
+  input_tokens?: number;
+  output_tokens?: number;
+  cost_usd?: number;
+}
 
 export interface TaskRecord {
   task_id: string;
@@ -28,10 +42,19 @@ export interface TaskRecord {
   root_session_id?: string;
   task_summary?: string;
   description?: string;
+  name?: string;
   category?: string;
   model?: string;
+  requested_model?: TaskModelRef;
+  resolved_model?: TaskModelRef;
+  fallback_models?: TaskModelRef[];
   started_at?: string;
   terminal_at?: string;
+  updated_at?: string;
+  /** The process holding a live task; absent or null once the record is orphaned. */
+  host_pid?: number | null;
+  child_session_id?: string;
+  run_stats?: TaskRunStats;
 }
 
 /** What the watcher already told the host about one task. */
@@ -155,15 +178,12 @@ export function taskChildEvents({ record, parentSessionId, cwd, previous }: Chil
   return { events, state };
 }
 
-export function tasksDirectory(cwd: string): string {
-  return join(cwd, ...TASKS_DIR_SEGMENTS);
-}
-
-/** Reads the task records this OmO session spawned. Missing directory = none. */
-export async function readTaskRecords(cwd: string, omoSessionId: string): Promise<TaskRecord[]> {
+/** Reads one task-state tree; a missing directory or a torn file is not an error. */
+async function readRoot(root: string, omoSessionId: string): Promise<TaskRecord[]> {
+  const directory = join(root, "tasks");
   let names: string[];
   try {
-    names = await readdir(tasksDirectory(cwd));
+    names = await readdir(directory);
   } catch {
     return [];
   }
@@ -171,7 +191,7 @@ export async function readTaskRecords(cwd: string, omoSessionId: string): Promis
   for (const name of names) {
     if (!name.startsWith("st_") || !name.endsWith(".json")) continue;
     try {
-      const parsed: unknown = JSON.parse(await readFile(join(tasksDirectory(cwd), name), "utf8"));
+      const parsed: unknown = JSON.parse(await readFile(join(directory, name), "utf8"));
       if (typeof parsed !== "object" || parsed === null) continue;
       const record = parsed as TaskRecord;
       if (typeof record.task_id !== "string" || record.task_id.length === 0) continue;
@@ -182,6 +202,29 @@ export async function readTaskRecords(cwd: string, omoSessionId: string): Promis
     } catch {
       // A record being written right now is read again on the next pass.
       continue;
+    }
+  }
+  return records;
+}
+
+/**
+ * Reads the task records this OmO session spawned, wherever OmO wrote them: the
+ * workspace's own `.omo/senpi-task` and every project tree under the agent
+ * directory, since OmO 5.x keeps them outside the checkout. A record written to
+ * two trees is read once, from the workspace's own tree.
+ */
+export async function readTaskRecords(
+  cwd: string,
+  omoSessionId: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<TaskRecord[]> {
+  const records: TaskRecord[] = [];
+  const seen = new Set<string>();
+  for (const root of await taskStateRoots(cwd, env)) {
+    for (const record of await readRoot(root, omoSessionId)) {
+      if (seen.has(record.task_id)) continue;
+      seen.add(record.task_id);
+      records.push(record);
     }
   }
   return records;

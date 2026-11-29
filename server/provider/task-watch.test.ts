@@ -142,7 +142,7 @@ it("reads only the records this session spawned", async () => {
   await writeFile(join(dir, "st_broken.json"), "{ not json");
   await writeFile(join(dir, "notes.txt"), "ignored");
 
-  const records = await readTaskRecords(root, "omo-session-1");
+  const records = await readTaskRecords(root, "omo-session-1", agentEnv(root));
 
   expect(records.map((entry) => entry.task_id)).toEqual(["st_mine"]);
 });
@@ -151,5 +151,56 @@ it("treats a project with no task directory as having no children", async () => 
   const root = await mkdtemp(join(tmpdir(), "omo-task-watch-"));
   roots.push(root);
 
-  expect(await readTaskRecords(root, "omo-session-1")).toEqual([]);
+  expect(await readTaskRecords(root, "omo-session-1", agentEnv(root))).toEqual([]);
+});
+
+/**
+ * A task-state tree the way OmO 5.x writes it: under the agent directory, one
+ * opaque directory per project, rather than in the checkout.
+ */
+async function projectTree(root: string, name: string, records: TaskRecord[]): Promise<void> {
+  const dir = join(root, "agent", "projects", name, "senpi-task", "tasks");
+  await mkdir(dir, { recursive: true });
+  for (const entry of records) {
+    await writeFile(join(dir, `${entry.task_id}.json`), JSON.stringify(entry));
+  }
+}
+
+function agentEnv(root: string): NodeJS.ProcessEnv {
+  return { OMO_CODING_AGENT_DIR: join(root, "agent") };
+}
+
+it("reads a task OmO wrote to a dot-prefixed project tree outside the checkout", async () => {
+  const root = await mkdtemp(join(tmpdir(), "omo-task-watch-"));
+  roots.push(root);
+  await projectTree(root, ".omo-16e434b18d8b", [record({ task_id: "st_dotted" })]);
+
+  const records = await readTaskRecords(join(root, "project"), "omo-session-1", agentEnv(root));
+
+  expect(records.map((entry) => entry.task_id)).toEqual(["st_dotted"]);
+});
+
+it("merges the records of two project trees for one session", async () => {
+  const root = await mkdtemp(join(tmpdir(), "omo-task-watch-"));
+  roots.push(root);
+  await projectTree(root, "3f1c9a", [record({ task_id: "st_first" })]);
+  await projectTree(root, ".omo-16e434b18d8b", [record({ task_id: "st_second" })]);
+  await projectTree(root, "3f1c9a", [record({ task_id: "st_theirs", parent_session_id: "another-session" })]);
+
+  const records = await readTaskRecords(join(root, "project"), "omo-session-1", agentEnv(root));
+
+  expect(records.map((entry) => entry.task_id).sort()).toEqual(["st_first", "st_second"]);
+});
+
+it("reads a task written to two trees once, from the workspace tree", async () => {
+  const root = await mkdtemp(join(tmpdir(), "omo-task-watch-"));
+  roots.push(root);
+  const dir = join(root, ".omo", "senpi-task", "tasks");
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(dir, "st_twice.json"), JSON.stringify(record({ task_id: "st_twice", status: "running" })));
+  await projectTree(root, "3f1c9a", [record({ task_id: "st_twice", status: "completed" })]);
+
+  const records = await readTaskRecords(root, "omo-session-1", agentEnv(root));
+
+  expect(records).toEqual([record({ task_id: "st_twice", status: "running" })]);
 });

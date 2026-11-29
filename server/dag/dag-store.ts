@@ -4,7 +4,7 @@ import { stripVTControlCharacters } from "node:util";
 import type { DagRun, DagSession, DagStatus, DagTask } from "../../shared/dag.js";
 import type { LocateDagPayload } from "../../shared/navigate.js";
 import { readSessionHeaders, sameCwd, type SessionHeader, sessionsDir } from "../provider/omo-store.js";
-import { taskStateDir as resolveTaskStateDir } from "../task-state.js";
+import { taskStateRoots as resolveTaskStateRoots } from "../task-state.js";
 
 /**
  * Error codes the DAG RPCs expose. Corrupt source data must surface as a
@@ -181,21 +181,72 @@ export interface DagStoreOptions {
   cwd: string;
   taskStateDir?: string;
   sessionsDir?: string;
+  env?: NodeJS.ProcessEnv;
 }
 
 function resolveOptions(options: DagStoreOptions) {
   if (!nonempty(options.cwd)) throw new TypeError("OmO DAG store requires cwd");
   const cwd = resolve(options.cwd);
+  const env = options.env ?? process.env;
   return {
     cwd,
-    taskStateDir: options.taskStateDir ? resolve(options.taskStateDir) : resolveTaskStateDir(cwd),
-    sessionsDir: resolve(options.sessionsDir ?? sessionsDir()),
+    env,
+    taskStateDir: options.taskStateDir ? resolve(options.taskStateDir) : undefined,
+    sessionsDir: resolve(options.sessionsDir ?? sessionsDir(env)),
   };
+}
+
+/**
+ * A tree to read and whether this workspace is the one that must be able to
+ * read it. Only the first root — the workspace's own tree, or the override —
+ * belongs to this workspace alone; the project trees are shared with every
+ * other workspace on the machine.
+ */
+interface StateRoot {
+  path: string;
+  strict: boolean;
+}
+
+/**
+ * Every tree that can hold this workspace's task state, cwd first, or the one
+ * directory an explicit override names.
+ */
+async function stateRoots(options: ReturnType<typeof resolveOptions>): Promise<StateRoot[]> {
+  const roots =
+    options.taskStateDir !== undefined
+      ? [options.taskStateDir]
+      : await resolveTaskStateRoots(options.cwd, options.env);
+  return roots.map((path, index) => ({ path, strict: index === 0 }));
 }
 
 interface TaskRecord {
   raw: Json;
 }
+
+/**
+ * Keep the first copy of every record: roots are ordered with the workspace's own
+ * tree first, so a record OmO wrote to two project directories resolves to the
+ * copy this workspace wrote. A record with no usable id cannot be matched to
+ * another copy and is kept for the filters below to judge.
+ */
+function dedupe(records: TaskRecord[], id: (raw: Json) => string | undefined): TaskRecord[] {
+  const seen = new Set<string>();
+  return records.filter(({ raw }) => {
+    const key = id(raw);
+    if (key === undefined) return true;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+const taskKey = (raw: Json): string | undefined => (nonempty(raw.task_id) ? raw.task_id : undefined);
+
+/** Runs name their id `runId`, and checkpoints name it `run_id`; `normalizeRun` prefers the snake_case one. */
+const runKey = (raw: Json): string | undefined => {
+  const id = raw.run_id ?? raw.runId;
+  return nonempty(id) ? id : undefined;
+};
 
 async function readRecords(directory: string): Promise<TaskRecord[]> {
   let names: string[];
@@ -203,7 +254,7 @@ async function readRecords(directory: string): Promise<TaskRecord[]> {
     names = await readdir(directory);
   } catch (error) {
     if ((error as { code?: string }).code === "ENOENT") return [];
-    throw error;
+    throw invalidRecord(directory, { path: directory, cause: error });
   }
   const records = await Promise.all(
     names
@@ -236,6 +287,21 @@ async function readRecords(directory: string): Promise<TaskRecord[]> {
   return records.filter((record): record is TaskRecord => record !== undefined);
 }
 
+/**
+ * Read one root. A project tree this workspace does not own is skipped when it
+ * cannot be read — a locked directory in another project must not take down
+ * this workspace's board — while the workspace's own tree still reports.
+ */
+async function readRoot(root: StateRoot, ...segments: string[]): Promise<TaskRecord[]> {
+  const directory = join(root.path, ...segments);
+  if (root.strict) return readRecords(directory);
+  try {
+    return await readRecords(directory);
+  } catch {
+    return [];
+  }
+}
+
 interface Catalog {
   cwd: string;
   sessions: Map<string, { id: string; cwd: string; createdAt: string; updatedAt: string; name?: string; file?: string }>;
@@ -245,11 +311,14 @@ interface Catalog {
 }
 
 async function readCatalog(options: ReturnType<typeof resolveOptions>): Promise<Catalog> {
-  const [headers, tasks, runs] = await Promise.all([
+  const roots = await stateRoots(options);
+  const [headers, taskLists, runLists] = await Promise.all([
     readSessionHeaders(options.sessionsDir),
-    readRecords(join(options.taskStateDir, "tasks")),
-    readRecords(join(options.taskStateDir, "dag", "runs")),
+    Promise.all(roots.map((root) => readRoot(root, "tasks"))),
+    Promise.all(roots.map((root) => readRoot(root, "dag", "runs"))),
   ]);
+  const tasks = dedupe(taskLists.flat(), taskKey);
+  const runs = dedupe(runLists.flat(), runKey);
 
   // A record that claims to be ours — it names a parent session, and a run also
   // declares schemaVersion 1 — but fails to normalise is corrupt, not foreign.
@@ -445,7 +514,7 @@ export async function locateDagDestination(
 
   const runOwner = new Map<string, string>();
   for (const { raw } of catalog.runs) {
-    const runId = raw.runId;
+    const runId = raw.run_id ?? raw.runId;
     const owner = nonempty(raw.rootSessionId) ? raw.rootSessionId : raw.parentSessionId;
     if (nonempty(runId) && nonempty(owner)) runOwner.set(runId, owner);
   }

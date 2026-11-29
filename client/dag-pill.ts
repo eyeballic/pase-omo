@@ -1,6 +1,7 @@
 import type { PluginButtonRegistration, PluginClientContext } from "@getpaseo/plugin/client";
 
 import { DagPillPopover } from "./pill.js";
+import { supportsCapability } from "../shared/agent-capabilities.js";
 import { activeRunsRpc, type DagRow } from "../shared/row.js";
 
 /**
@@ -54,8 +55,7 @@ export function pillLabel(rows: readonly DagRow[]): string | null {
   return `DAG ${live.completed}/${live.total}`;
 }
 
-export const isOmoAgent = (agent: ListedAgent): boolean =>
-  (agent.provider ?? "").toLowerCase().includes("omo");
+export const isOmoAgent = (agent: ListedAgent): boolean => supportsCapability(agent.provider, "dag");
 
 /**
  * Per-agent composer pill showing that agent's live DAG progress.

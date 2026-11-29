@@ -38,6 +38,7 @@ async function fixture() {
   const cwd = join(root, "project");
   const paseoHome = join(root, "paseo");
   vi.stubEnv("PASEO_HOME", paseoHome);
+  vi.stubEnv("OMO_CODING_AGENT_DIR", join(root, "omo-agent"));
   vi.stubEnv("PASEO_OMO_TASK_STATE_DIR", "");
   vi.stubEnv("OMO_HERDR_DAG_TASK_STATE_DIR", "");
 
@@ -166,12 +167,28 @@ test("a run that did not change is not republished after the grace window closes
   await publisher.onTurnStarted(agent, context);
   await publisher.settle();
 
-  // The polling watch is gone, but the published signatures are NOT: Paseo's
-  // timeline store appends every item under a fresh seq (agent-timeline-store
-  // append() pushes a new row), so re-appending the same `dag-<runId>` adds a
-  // SECOND rendered card instead of replacing the first one. That is the
-  // repeated-card symptom this plugin exists to avoid, so an unchanged run
-  // stays unpublished across turns.
+  // The polling watch is gone, but the published signatures are NOT: the
+  // daemon merges plugin items that share a `${pluginId}/${id}` identity into
+  // the latest one (timeline-projection.js), so re-appending `dag-<runId>`
+  // updates that card in place. The in-process dedupe still avoids the write,
+  // so an unchanged run stays unpublished across turns.
   expect(appends.map((item) => item.id)).toEqual(["dag-dag_1"]);
+  publisher.dispose();
+});
+
+test("a provider outside the dag capability is not watched, even when its id contains omo", async () => {
+  const { agent, saveRun, saveAgentRecord } = await fixture();
+  await saveAgentRecord();
+  await saveRun("dag_1", "completed");
+  const context = stubContext();
+  const publisher = createPublisher();
+
+  const other = { ...agent, provider: "omox" };
+  await publisher.onTurnStarted(other, context);
+  await publisher.onTurnEnded(other, context);
+  await vi.advanceTimersByTimeAsync(GRACE_MS + 1000);
+  await publisher.settle();
+
+  expect(appends).toEqual([]);
   publisher.dispose();
 });
