@@ -54,6 +54,17 @@ export function isUpdateJobRunning(job: OmoUpdateJob | null | undefined): boolea
 }
 
 /**
+ * Who is in the way, when anyone is. The server refuses an install while any
+ * Paseo agent is live, so the button says so before the press rather than
+ * reporting the refusal afterwards.
+ */
+export function runningAgentsLine(status: OmoUpdateStatusPayload | undefined): string {
+  const running = status?.runningAgents ?? 0;
+  if (running === 0) return "";
+  return `실행 중인 에이전트 ${running}개가 설치를 막고 있습니다. 모두 유휴 상태가 되면 설치할 수 있습니다.`;
+}
+
+/**
  * What the job says about itself, in one line.
  *
  * The apply RPC returns as soon as the work starts - the daemon kills a plugin
@@ -62,6 +73,9 @@ export function isUpdateJobRunning(job: OmoUpdateJob | null | undefined): boolea
  */
 export function jobText(job: OmoUpdateJob | null | undefined): string {
   if (!job) return "";
+  // A refused install never suspended or replaced anything, so it reports the
+  // gate's own reason instead of the outcome lines below.
+  if (job.blockedReason) return job.blockedReason;
   if (job.phase === "suspending") return `Stopping ${job.total || ""} sessions…`.replace("  ", " ");
   if (job.phase === "installing") return "Installing OmO…";
   if (job.phase === "resuming") return `Resuming sessions (${job.resumed}/${job.suspended})…`;
@@ -149,12 +163,14 @@ function OmoUpdateBody(props: {
   const data = status.data;
   const job = data?.job ?? null;
   const running = apply.isPending || isUpdateJobRunning(job);
+  const blocked = (data?.runningAgents ?? 0) > 0;
   const sessionLine =
     data === undefined
       ? ""
       : data.liveSessions === 0
         ? "No OmO session is open right now."
         : `${data.liveSessions} OmO session${data.liveSessions === 1 ? "" : "s"} will be stopped and started again on the same conversation.`;
+  const gateLine = runningAgentsLine(data);
 
   const handleUpdate = useCallback(() => apply.mutate(true), [apply]);
   const handleRestart = useCallback(() => apply.mutate(false), [apply]);
@@ -165,18 +181,23 @@ function OmoUpdateBody(props: {
       <Text style={styles.title}>OmO update</Text>
       <Text style={styles.body}>{updateSummary(data)}</Text>
       {sessionLine ? <Text style={styles.body}>{sessionLine}</Text> : null}
+      {gateLine ? <Text style={styles.body}>{gateLine}</Text> : null}
       {data?.error ? <Text style={styles.error}>{data.error}</Text> : null}
 
       <View style={styles.actions}>
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="Update OmO and restart every session"
-          disabled={running}
-          style={[styles.button, running && styles.disabled]}
+          disabled={running || blocked}
+          style={[styles.button, (running || blocked) && styles.disabled]}
           onPress={handleUpdate}
         >
           <Text style={styles.primaryText}>
-            {running ? "Working…" : "Update, then restart every session"}
+            {running
+              ? "Working…"
+              : blocked
+                ? "실행 중인 에이전트가 있으면 설치할 수 없습니다"
+                : "Update, then restart every session"}
           </Text>
         </Pressable>
         <Pressable

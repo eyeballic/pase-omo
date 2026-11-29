@@ -1,9 +1,10 @@
 import type { PluginTheme } from "@getpaseo/plugin";
-import type { PluginAgentPanelProps } from "@getpaseo/plugin/client";
+import { useAgent, type PluginAgentPanelProps } from "@getpaseo/plugin/client";
 import { useEffect, useMemo, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 
 import { ApprovalPopup, useHasPendingApproval } from "./approval.js";
+import { supportsCapability } from "../shared/agent-capabilities.js";
 
 function createStyles(theme: PluginTheme, compact: boolean) {
   return StyleSheet.create({
@@ -38,6 +39,19 @@ function createStyles(theme: PluginTheme, compact: boolean) {
 }
 
 /**
+ * Whether this agent's requests reach this panel at all.
+ *
+ * A null provider means the host holds no snapshot of the agent yet; the panel
+ * keeps the legacy answer it gave before this gate existed rather than
+ * deciding from a missing value. Providers that answer through the host's own
+ * permission cards opt out here, which is also what unarms the poll.
+ */
+export function usesLegacyApprovals(provider: string | null | undefined): boolean {
+  if (provider === null || provider === undefined) return true;
+  return supportsCapability(provider, "approvalsPanel");
+}
+
+/**
  * Agent-side panel that surfaces an OmO request waiting on the user.
  *
  * The popup itself is a host Modal, which has to be opened by something: this
@@ -47,14 +61,25 @@ function createStyles(theme: PluginTheme, compact: boolean) {
 export function ApprovalPanel({ agentId, theme, layout, navigation }: PluginAgentPanelProps) {
   const compact = layout.compact;
   const styles = useMemo(() => createStyles(theme, compact), [theme, compact]);
+  const provider = useAgent(agentId, (agent) => agent.provider);
+  const legacy = usesLegacyApprovals(provider);
   // Older hosts expose no navigation, and the "View in session" affordance is
   // hidden rather than dead when they do not.
-  const pending = useHasPendingApproval(agentId);
+  const pending = useHasPendingApproval(agentId, legacy);
   const [open, setOpen] = useState(false);
 
   useEffect(() => {
     if (pending) setOpen(true);
   }, [pending]);
+
+  if (!legacy) {
+    return (
+      <View style={styles.panel}>
+        <Text style={styles.title}>OmO Approvals</Text>
+        <Text style={styles.body}>OmO legacy 전용 — Pi 승인은 native permission 카드로 처리됩니다</Text>
+      </View>
+    );
+  }
 
   return (
     <View style={styles.panel}>

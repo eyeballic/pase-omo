@@ -37,6 +37,11 @@ export const OmoUpdateJobSchema = z.object({
   /** One line per session that failed to stop or come back. */
   failures: z.array(z.string()),
   installError: z.string().nullable(),
+  /**
+   * Why the job refused to start installing, when the gate stopped it before any
+   * session was touched. Absent on every run that got past the gate.
+   */
+  blockedReason: z.string().nullable().optional(),
   /** Version read back after the job finished. */
   version: z.string().nullable(),
   startedAt: z.string(),
@@ -52,6 +57,12 @@ export const OmoUpdateStatusPayloadSchema = z.object({
   updateAvailable: z.boolean(),
   /** How many OmO sessions a restart would stop and resume. */
   liveSessions: z.number().int().nonnegative(),
+  /**
+   * Paseo agents that are running or starting right now, any provider. A
+   * non-zero count is what refuses an install: the installer rewrites files a
+   * live agent may be running from.
+   */
+  runningAgents: z.number().int().nonnegative(),
   /** The exact command `update.apply` would run, for the button to show. */
   installCommand: z.string(),
   /** Why the check could not answer, when either version is null. */
