@@ -38,6 +38,16 @@ function createStyles(theme: PluginTheme, compact: boolean) {
   });
 }
 
+/** Title shown for every OmO provider that uses this panel. */
+export const APPROVAL_PANEL_TITLE = "OmO Approvals";
+
+/**
+ * Notice for providers that answer through the host's own permission cards.
+ * Exported so the copy can be asserted without a renderer.
+ */
+export const NATIVE_APPROVALS_NOTICE =
+  "OmO approvals use this panel; Pi approvals are handled by the host's native permission card.";
+
 /**
  * Whether this agent's requests reach this panel at all.
  *
@@ -75,15 +85,15 @@ export function ApprovalPanel({ agentId, theme, layout, navigation }: PluginAgen
   if (!legacy) {
     return (
       <View style={styles.panel}>
-        <Text style={styles.title}>OmO Approvals</Text>
-        <Text style={styles.body}>OmO legacy 전용 — Pi 승인은 native permission 카드로 처리됩니다</Text>
+        <Text style={styles.title}>{APPROVAL_PANEL_TITLE}</Text>
+        <Text style={styles.body}>{NATIVE_APPROVALS_NOTICE}</Text>
       </View>
     );
   }
 
   return (
     <View style={styles.panel}>
-      <Text style={styles.title}>OmO Approvals</Text>
+      <Text style={styles.title}>{APPROVAL_PANEL_TITLE}</Text>
       {pending ? <Text style={styles.badge}>Waiting</Text> : null}
       <Text style={styles.body}>
         {pending
