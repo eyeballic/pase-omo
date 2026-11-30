@@ -7,6 +7,7 @@ import type {
   ProviderConfigState,
   ProviderEvent,
   ProviderModel,
+  ProviderMetric,
   ProviderNotice,
   ProviderPermissionResponse,
   ProviderSessionConfig,
@@ -20,6 +21,7 @@ import type { OmoProviderFeatures } from "./provider.js";
 import { omoSessionRegistry } from "./session-registry.js";
 import type { OmoLaunch } from "./omo-cli.js";
 import { createMcpExtensionFile, type McpExtensionFile, mapMcpServers, redactMcpSecrets } from "./mcp-injection.js";
+import { type TurnTiming, turnMetrics } from "./omo-metrics.js";
 import { type OmoEvent, OmoProcess } from "./omo-process.js";
 import { todoItems, toolCallDetail, toolResultText } from "./tool-detail.js";
 import { finalTodoPublication, holdTodo, type TodoPublishItem } from "./todo-publish.js";
@@ -552,6 +554,12 @@ export class OmoSession {
   private mcpExtension: McpExtensionFile | undefined;
   /** Credentials of the current extension, which a replacement refreshes. */
   private mcpSecrets: readonly string[];
+  /** The live turn's timing sources, reset at each turn boundary. */
+  private turnRequestedAt: number | undefined;
+  private turnFirstDeltaAt: number | undefined;
+  private turnLastDeltaAt: number | undefined;
+  private turnTiming: TurnTiming | undefined;
+  private turnOutputTokens: number | undefined;
 
   constructor(options: OmoSessionOptions) {
     this.options = options;
@@ -1134,6 +1142,7 @@ export class OmoSession {
     this.turnSeq += 1;
     const turnId = `turn-${this.turnSeq}`;
     this.activeTurnId = turnId;
+    this.beginTurnTracking();
     this.publishUserPrompt(`user-${this.turnSeq}`, clientMessageId, text);
     this.emit({ type: "session.prompt_result", sessionId: this.sessionId, clientMessageId, result: { type: "turn", turnId } });
     this.emit({ type: "session.turn", sessionId: this.sessionId, turnId, state: "started" });
@@ -1152,6 +1161,7 @@ export class OmoSession {
   private failTurn(turnId: string, message: string): void {
     if (this.activeTurnId !== turnId) return;
     this.activeTurnId = null;
+    this.resetTurnTracking();
     this.emit({ type: "session.turn", sessionId: this.sessionId, turnId, state: "failed", error: { message } });
   }
 
@@ -1210,6 +1220,66 @@ export class OmoSession {
     this.todoCardReady = undefined;
     this.pendingUserEchoes.length = 0;
     this.activeTurnId = null;
+    this.resetTurnTracking();
+  }
+
+  /** Start the clock a turn's footer metrics fall back to. */
+  private beginTurnTracking(): void {
+    this.turnRequestedAt = Date.now();
+    this.turnFirstDeltaAt = undefined;
+    this.turnLastDeltaAt = undefined;
+    this.turnTiming = undefined;
+    this.turnOutputTokens = undefined;
+  }
+
+  private resetTurnTracking(): void {
+    this.turnRequestedAt = undefined;
+    this.turnFirstDeltaAt = undefined;
+    this.turnLastDeltaAt = undefined;
+    this.turnTiming = undefined;
+    this.turnOutputTokens = undefined;
+  }
+
+  /**
+   * The timing rows this turn earned.
+   *
+   * Paseo's own providers stamp `durationMs`; OmO sends the message's real
+   * `timing` instead, so the provider derives TTFT/Speed/Model time itself.
+   */
+  private currentTurnMetrics(): ProviderMetric[] {
+    return turnMetrics({
+      ...(this.turnTiming !== undefined ? { timing: this.turnTiming } : {}),
+      requestedAt: this.turnRequestedAt ?? Date.now(),
+      ...(this.turnFirstDeltaAt !== undefined ? { firstDeltaAt: this.turnFirstDeltaAt } : {}),
+      ...(this.turnLastDeltaAt !== undefined ? { lastDeltaAt: this.turnLastDeltaAt } : {}),
+      ...(this.turnOutputTokens !== undefined ? { outputTokens: this.turnOutputTokens } : {}),
+    });
+  }
+
+  /** Remember the turn's first and latest assistant delta. */
+  private markDelta(): void {
+    const now = Date.now();
+    if (this.turnFirstDeltaAt === undefined) this.turnFirstDeltaAt = now;
+    this.turnLastDeltaAt = now;
+  }
+
+  /** Keep the last assistant message's real timing and output token count. */
+  private captureTurnTiming(message: Json): void {
+    const timing = message.timing;
+    if (typeof timing === "object" && timing !== null) {
+      const source = timing as Json;
+      const next: TurnTiming = {};
+      for (const key of ["requestedAt", "firstTokenAt", "lastTokenAt", "endedAt", "generationMs"] as const) {
+        const value = source[key];
+        if (typeof value === "number" && Number.isFinite(value)) next[key] = value;
+      }
+      if (Object.keys(next).length > 0) this.turnTiming = next;
+    }
+    const usage = message.usage;
+    if (typeof usage === "object" && usage !== null) {
+      const output = (usage as Json).output;
+      if (typeof output === "number" && Number.isFinite(output)) this.turnOutputTokens = output;
+    }
   }
 
   /** True while this session has no child process, i.e. between suspend and resume. */
@@ -1480,6 +1550,7 @@ export class OmoSession {
         if (!this.activeTurnId) {
           this.turnSeq += 1;
           this.activeTurnId = `turn-${this.turnSeq}`;
+          this.beginTurnTracking();
           this.emit({ type: "session.turn", sessionId: this.sessionId, turnId: this.activeTurnId, state: "started" });
         }
         return;
@@ -1497,6 +1568,7 @@ export class OmoSession {
         const turnId = this.activeTurnId;
         if (!turnId) return;
         this.activeTurnId = null;
+        this.resetTurnTracking();
         this.emit({ type: "session.turn", sessionId: this.sessionId, turnId, state: "canceled" });
         return;
       }
@@ -1549,13 +1621,24 @@ export class OmoSession {
     }
 
     const turnId = this.activeTurnId;
-    if (!turnId) return;
+    if (!turnId) {
+      this.resetTurnTracking();
+      return;
+    }
     this.activeTurnId = null;
     if (event && event.willRetry === true) {
       this.activeTurnId = turnId;
       return;
     }
-    this.emit({ type: "session.turn", sessionId: this.sessionId, turnId, state: "completed" });
+    const metrics = this.currentTurnMetrics();
+    this.resetTurnTracking();
+    this.emit({
+      type: "session.turn",
+      sessionId: this.sessionId,
+      turnId,
+      state: "completed",
+      ...(metrics.length > 0 ? { metrics } : {}),
+    });
     const usage = usageOf(event);
     if (usage) this.emit({ type: "session.usage", sessionId: this.sessionId, turnId, usage });
     // The turn's own usage says nothing about how full the window is now; OmO
@@ -1628,6 +1711,7 @@ export class OmoSession {
         this.textBuffers.set(this.streamItemId("assistant", contentIndex), "");
         return;
       case "text_delta": {
+        this.markDelta();
         const id = this.streamItemId("assistant", contentIndex);
         const next = (this.textBuffers.get(id) ?? "") + String(event.delta ?? "");
         this.textBuffers.set(id, next);
@@ -1644,6 +1728,7 @@ export class OmoSession {
         this.textBuffers.set(this.streamItemId("reasoning", contentIndex), "");
         return;
       case "thinking_delta": {
+        this.markDelta();
         const id = this.streamItemId("reasoning", contentIndex);
         const next = (this.textBuffers.get(id) ?? "") + String(event.delta ?? "");
         this.textBuffers.set(id, next);
@@ -1716,6 +1801,7 @@ export class OmoSession {
   private handleMessageEnd(raw: unknown): void {
     if (roleOf(raw) !== "assistant") return;
     const message = raw as Json;
+    this.captureTurnTiming(message);
     const content = message.content;
     if (Array.isArray(content)) {
       let published = false;
