@@ -17,7 +17,7 @@ import type { ApprovalResponse, PendingApprovalRequest } from "../../shared/appr
 import type { OmoProviderFeatures } from "./provider.js";
 import { omoSessionRegistry } from "./session-registry.js";
 import type { OmoLaunch } from "./omo-cli.js";
-import { type McpExtensionFile, redactMcpSecrets } from "./mcp-injection.js";
+import { createMcpExtensionFile, type McpExtensionFile, mapMcpServers, redactMcpSecrets } from "./mcp-injection.js";
 import { type OmoEvent, OmoProcess } from "./omo-process.js";
 import { todoItems, toolCallDetail, toolResultText } from "./tool-detail.js";
 import { finalTodoPublication, holdTodo, type TodoPublishItem } from "./todo-publish.js";
@@ -474,10 +474,16 @@ export class OmoSession {
   private taskScanning = false;
   /** Set once a child reported the workers TypeScript extension would not load. */
   private workersLoadFailed = false;
+  /** This session's MCP extension; replaced when its file disappears on resume. */
+  private mcpExtension: McpExtensionFile | undefined;
+  /** Credentials of the current extension, which a replacement refreshes. */
+  private mcpSecrets: readonly string[];
 
   constructor(options: OmoSessionOptions) {
     this.options = options;
     this.config = options.config;
+    this.mcpExtension = options.mcpExtension;
+    this.mcpSecrets = options.mcpSecrets ?? [];
     this.proc = this.createProcess(options.sessionFile);
     this.unregisterSession = omoSessionRegistry.add(this);
   }
@@ -590,7 +596,7 @@ export class OmoSession {
     if (this.config.systemPrompt) args.push("--append-system-prompt", this.config.systemPrompt);
     // One file per session, holding this session's servers only. It is created
     // by the provider and removed when this session closes.
-    if (this.options.mcpExtension) args.push("--extension", this.options.mcpExtension.file);
+    if (this.mcpExtension) args.push("--extension", this.mcpExtension.file);
     // `paseo_workers` is how an agent drives Paseo's worker surface, so every
     // OmO session loads it whether or not MCP servers were configured.
     const tsPath = workersExtensionPath();
@@ -610,7 +616,7 @@ export class OmoSession {
 
   /** This session's classified credentials, or none. Tolerates partial harnesses. */
   private get secrets(): readonly string[] {
-    return this.options.mcpSecrets ?? [];
+    return this.mcpSecrets ?? this.options.mcpSecrets ?? [];
   }
 
   /** Redact classified values from text headed for a published surface. */
@@ -1098,6 +1104,9 @@ export class OmoSession {
   async resume(): Promise<void> {
     if (this.closed || !this.suspended) return;
     const sessionFile = this.durableSessionFile;
+    // The child is what reads the extension, and a file removed since the last
+    // spawn would only make the resumed session lose its MCP tools silently.
+    await this.ensureMcpExtension();
     this.proc = this.createProcess(sessionFile);
     this.suspended = false;
     this.proc.start();
@@ -1107,6 +1116,43 @@ export class OmoSession {
     this.publishCommands();
     const persistence = this.persistence();
     if (persistence) this.emit({ type: "session.persistence", sessionId: this.sessionId, persistence });
+  }
+
+  /**
+   * Rewrite or drop this session's MCP extension when its file is gone.
+   *
+   * Only a resume can find it missing: the temp directory is this process's own
+   * and a sweep skips it, so a deletion came from outside. The servers are
+   * re-mapped from the live config rather than remembered, because the config is
+   * what a regenerated file must describe. A config that no longer yields any
+   * server leaves the session without the extension instead of handing OmO a
+   * path that does not exist.
+   */
+  private async ensureMcpExtension(): Promise<void> {
+    const current = this.mcpExtension;
+    if (!current || existsSync(current.file)) return;
+    const mapping = mapMcpServers(this.config.mcpServers, {
+      ...process.env,
+      ...this.config.env,
+    } as Record<string, string>);
+    try {
+      await current.cleanup();
+    } catch (error) {
+      this.log(`MCP extension cleanup failed: ${describe(error)}`);
+    }
+    this.mcpSecrets = mapping.secrets;
+    if (mapping.servers.length === 0) {
+      this.mcpExtension = undefined;
+      this.log("MCP extension file is gone and no server can be re-injected; resuming without MCP tools");
+      return;
+    }
+    try {
+      this.mcpExtension = await createMcpExtensionFile(mapping, { sessionId: this.sessionId });
+      this.log(`re-injected ${mapping.servers.length} MCP server${mapping.servers.length === 1 ? "" : "s"} for this resume`);
+    } catch (error) {
+      this.mcpExtension = undefined;
+      this.log(`MCP extension could not be rewritten: ${redactMcpSecrets(describe(error), mapping.secrets)}`);
+    }
   }
 
   async configure(changes: {
@@ -1253,7 +1299,7 @@ export class OmoSession {
     for (const timer of this.flushTimers.values()) clearTimeout(timer);
     this.flushTimers.clear();
     this.proc.stop();
-    const extension = this.options.mcpExtension;
+    const extension = this.mcpExtension;
     if (extension) {
       try {
         await extension.cleanup();

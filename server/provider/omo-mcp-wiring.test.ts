@@ -326,6 +326,62 @@ describe("session lifetime", () => {
     await expect(stat(extension.file)).resolves.toBeTruthy();
   });
 
+  it("rewrites a deleted extension file before the resumed child starts", async () => {
+    const sessionFile = join(agentDir, "sessions", "deleted.jsonl");
+    await mkdir(dirname(sessionFile), { recursive: true });
+    await writeFile(sessionFile, '{"type":"message"}\n');
+    const mapping = mapMcpServers(
+      { probe: { type: "http", url: "http://127.0.0.1:9/mcp", headers: { Authorization: "Bearer deleted-file-secret" } } },
+      { OMO_CODING_AGENT_DIR: agentDir },
+    );
+    const extension = await createMcpExtensionFile(mapping, { sessionId: "deleted-1" });
+    const cleaned = vi.spyOn(extension, "cleanup");
+    harnessState.state = { sessionFile };
+    const { session, logs } = directSession({
+      config: sessionConfig({ mcpServers: { probe: { type: "http", url: "http://127.0.0.1:9/mcp", headers: { Authorization: "Bearer deleted-file-secret" } } } }),
+      mcpExtension: extension,
+      mcpSecrets: mapping.secrets,
+    });
+
+    await session.open("open-1", "skip");
+    await session.suspend();
+    await rm(extension.file);
+    await expect(stat(extension.file)).rejects.toMatchObject({ code: "ENOENT" });
+    const beforeResume = harnessState.processes.length;
+    await session.resume();
+    const resumed = sessionProcess(beforeResume);
+
+    const rewritten = mcpExtensionArg(resumed.options.args);
+    expect(rewritten).not.toBe(extension.file);
+    await expect(stat(rewritten)).resolves.toBeTruthy();
+    await expect(readFile(rewritten, "utf8")).resolves.toContain("probe");
+    expect(cleaned).toHaveBeenCalled();
+    expect(logs.some((line) => /re-injected 1 MCP server/.test(line))).toBe(true);
+    await expect(stat(sessionFile)).resolves.toBeTruthy();
+  });
+
+  it("resumes without an extension when no server can be re-injected", async () => {
+    const sessionFile = join(agentDir, "sessions", "empty.jsonl");
+    await mkdir(dirname(sessionFile), { recursive: true });
+    await writeFile(sessionFile, '{"type":"message"}\n');
+    const mapping = mapMcpServers({ probe: { type: "http", url: "http://127.0.0.1:9/mcp" } }, { OMO_CODING_AGENT_DIR: agentDir });
+    const extension = await createMcpExtensionFile(mapping, { sessionId: "empty-1" });
+    harnessState.state = { sessionFile };
+    const { session, logs } = directSession({ mcpExtension: extension, mcpSecrets: mapping.secrets });
+
+    await session.open("open-1", "skip");
+    await session.suspend();
+    await rm(extension.file);
+    const beforeResume = harnessState.processes.length;
+    await session.resume();
+    const resumed = sessionProcess(beforeResume);
+
+    expect(extensionArgs(resumed.options.args)).toEqual([workersExtensionPath()]);
+    expect(logs.filter((line) => /no server can be re-injected/.test(line))).toHaveLength(1);
+    await expect(stat(extension.file)).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(stat(sessionFile)).resolves.toBeTruthy();
+  });
+
   it("removes its extension on close, keeps the session file, and stops the child", async () => {
     const sessionFile = join(agentDir, "sessions", "kept.jsonl");
     await mkdir(dirname(sessionFile), { recursive: true });
