@@ -54,6 +54,7 @@ export class OmoProcess {
     { resolve(value: OmoResponse): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }
   >();
   private exited = false;
+  private lastExitCode: number | null | undefined;
   private resolveExit: (() => void) | undefined;
   /**
    * Settles once the child is gone (exit, spawn failure, or the kill backstop
@@ -75,6 +76,11 @@ export class OmoProcess {
 
   get stderr(): string {
     return this.stderrTail;
+  }
+
+  /** How the child ended; undefined while it is still running. */
+  get exitCode(): number | null | undefined {
+    return this.lastExitCode;
   }
 
   start(): void {
@@ -106,6 +112,7 @@ export class OmoProcess {
   private finish(code: number | null, signal: string | null): void {
     if (this.exited) return;
     this.exited = true;
+    this.lastExitCode = code;
     this.resolveExit?.();
     this.options.onExit({ code, signal, stderr: this.stderrTail });
   }

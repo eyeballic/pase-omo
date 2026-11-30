@@ -474,6 +474,8 @@ export class OmoSession {
   private closed = false;
   /** True between `suspend()` and `resume()`, when no child process exists. */
   private suspended = false;
+  /** True while `open()` is still starting the child, before the session is live. */
+  private opening = false;
   /** What has already been published for each `task()` run, keyed by task id. */
   private readonly taskStates = new Map<string, TaskState>();
   private taskTimer: ReturnType<typeof setTimeout> | null = null;
@@ -518,8 +520,11 @@ export class OmoSession {
       onExit: ({ code, stderr }) => {
         this.noteWorkersLoadFailure(stderr);
         // A suspended session asked for this exit; reporting it would surface
-        // the pause as a crash and mark the agent failed in Paseo.
-        if (this.closed || this.suspended) return;
+        // the pause as a crash and mark the agent failed in Paseo. An exit while
+        // the session is still opening is the failed open itself: `open()`
+        // rethrows that refusal on its request, so publishing it here too would
+        // show the same lock twice.
+        if (this.closed || this.suspended || this.opening) return;
         options.onRuntimeFailure(runtimeFailureMessage(code, stderr));
       },
       log: (message) => this.log(message),
@@ -709,41 +714,63 @@ export class OmoSession {
 
   /** Spawn, wait for the agent session to exist, and publish the opened state. */
   async open(requestId: string, history: "replay" | "skip"): Promise<void> {
-    this.proc.start();
-    this.state = await this.proc.call<OmoStateRecord>("get_state", {}, 240_000);
-    // What the chat already shows, so a reopened session does not redraw it.
-    this.lastTodoSignature = await lastPublishedTodo(this.todoMemoryKey);
-    await this.refreshCatalog();
+    this.opening = true;
+    try {
+      this.proc.start();
+      this.state = await this.proc.call<OmoStateRecord>("get_state", {}, 240_000);
+      // What the chat already shows, so a reopened session does not redraw it.
+      this.lastTodoSignature = await lastPublishedTodo(this.todoMemoryKey);
+      await this.refreshCatalog();
 
-    // Hoisted: under exactOptionalPropertyTypes a second call to persistence()
-    // inside the spread is not narrowed by the guard, so the optional property
-    // would widen back to `| undefined`.
-    const persistence = this.persistence();
-    const { title } = this.config;
+      // Hoisted: under exactOptionalPropertyTypes a second call to persistence()
+      // inside the spread is not narrowed by the guard, so the optional property
+      // would widen back to `| undefined`.
+      const persistence = this.persistence();
+      const { title } = this.config;
 
-    this.emit({
-      type: "session.opened",
-      requestId,
-      sessionId: this.sessionId,
-      capabilities: this.options.capabilities,
-      restoration: "core",
-      ...(persistence ? { persistence } : {}),
-      ...(title ? { title } : {}),
-      cwd: this.config.cwd,
-    });
-    // Mapping outcomes are known before the spawn and matter after the session
-    // exists, so they ride the opened state instead of the open request.
-    for (const notice of this.options.notices ?? []) {
-      this.emit({ type: "session.notice", sessionId: this.sessionId, notice });
+      this.emit({
+        type: "session.opened",
+        requestId,
+        sessionId: this.sessionId,
+        capabilities: this.options.capabilities,
+        restoration: "core",
+        ...(persistence ? { persistence } : {}),
+        ...(title ? { title } : {}),
+        cwd: this.config.cwd,
+      });
+      // Mapping outcomes are known before the spawn and matter after the session
+      // exists, so they ride the opened state instead of the open request.
+      for (const notice of this.options.notices ?? []) {
+        this.emit({ type: "session.notice", sessionId: this.sessionId, notice });
+      }
+      this.emit({ type: "session.config", sessionId: this.sessionId, config: this.configState() });
+      this.publishCommands();
+      if (history === "replay") await this.replay();
+      // Paseo sends the first turn on `session.ready`, so the servers have to be
+      // attaching before it is published or the turn can race their tools.
+      await this.waitForInjectedMcp();
+      this.emit({ type: "session.ready", requestId, sessionId: this.sessionId });
+      this.scheduleTaskScan(TASK_POLL_ACTIVE_MS);
+    } catch (error) {
+      throw this.openFailure(error);
+    } finally {
+      this.opening = false;
     }
-    this.emit({ type: "session.config", sessionId: this.sessionId, config: this.configState() });
-    this.publishCommands();
-    if (history === "replay") await this.replay();
-    // Paseo sends the first turn on `session.ready`, so the servers have to be
-    // attaching before it is published or the turn can race their tools.
-    await this.waitForInjectedMcp();
-    this.emit({ type: "session.ready", requestId, sessionId: this.sessionId });
-    this.scheduleTaskScan(TASK_POLL_ACTIVE_MS);
+  }
+
+  /**
+   * A startup rejection, rewritten when the child was refused by the session lock.
+   *
+   * OmO's second opener answers nothing and exits, so `get_state` is rejected by
+   * its exit. Only the lock sentence is actionable, and it is rebuilt from the
+   * pid so no other stderr body - which can carry MCP credentials off the
+   * child's command line - reaches the daemon. Every other failure keeps the
+   * original error, whose message already names the exit code.
+   */
+  private openFailure(error: unknown): unknown {
+    const stderr = this.proc.stderr ?? "";
+    if (!LOCK_STDERR.test(stderr)) return error;
+    return new Error(runtimeFailureMessage(this.proc.exitCode ?? null, stderr));
   }
 
   /**
