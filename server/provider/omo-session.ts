@@ -808,7 +808,7 @@ export class OmoSession {
       // inside the spread is not narrowed by the guard, so the optional property
       // would widen back to `| undefined`.
       const persistence = this.persistence();
-      const { title } = this.config;
+      const title = this.config.title?.trim();
 
       this.emit({
         type: "session.opened",

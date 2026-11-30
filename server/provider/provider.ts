@@ -488,7 +488,11 @@ function createOmoConnection(capabilities: readonly string[], features: OmoProvi
       if (input.type !== "session.open" && "sessionId" in input && !sessions.has(input.sessionId)) {
         throw new Error(`Unknown OmO session: ${input.sessionId}`);
       }
-      requireProviderCapabilities(capabilities, input);
+      // An unsupported rewind scope is answered in dispatch, so it fails the
+      // request instead of throwing out of the send call.
+      const unsupportedRewind =
+        input.type === "session.revert" && input.scope !== "conversation";
+      if (!unsupportedRewind) requireProviderCapabilities(capabilities, input);
       queueMicrotask(() => {
         if (closed) return;
         void dispatch(input).catch((error: unknown) => log(`dispatch failed: ${describe(error)}`));
