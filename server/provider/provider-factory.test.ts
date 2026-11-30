@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { mkdtemp } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -39,11 +39,12 @@ beforeEach(async () => {
   process.env.PASEO_OMO_COMMAND = JSON.stringify([join(agentDir, "omo-stub")]);
 });
 
-afterEach(() => {
+afterEach(async () => {
   if (previousAgentDir === undefined) delete process.env.OMO_CODING_AGENT_DIR;
   else process.env.OMO_CODING_AGENT_DIR = previousAgentDir;
   if (previousCommand === undefined) delete process.env.PASEO_OMO_COMMAND;
   else process.env.PASEO_OMO_COMMAND = previousCommand;
+  if (agentDir !== undefined) await rm(agentDir, { recursive: true, force: true });
 });
 
 describe("createOmoProvider defaults", () => {
