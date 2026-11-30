@@ -19,8 +19,10 @@ export const PROVIDER_ID = "omo";
 export const PROVIDER_LABEL = "OmO";
 
 /**
- * Provider id for the MCP-style variant: OmO driven with its MCP server injected
- * rather than through the RPC connection that `PROVIDER_ID` uses.
+ * Provider id for the MCP-style variant: the same `omo --mode rpc` bridge as
+ * `PROVIDER_ID`, plus a session-scoped MCP extension file that declares the
+ * agent's Paseo MCP servers. It sits behind `PASEO_OMO_MCP_PROVIDER` so the
+ * injected tools can be rolled back without touching saved sessions.
  */
 export const OMO_MCP_PROVIDER_ID = "omo-mcp";
 

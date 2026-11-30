@@ -298,21 +298,24 @@ function createOmoConnection(capabilities: readonly string[], features: OmoProvi
       // nothing in an extension declaration.
       const mapping = mapMcpServers(config.mcpServers, { ...process.env, ...config.env } as Record<string, string>);
       mcpSecrets = mapping.secrets;
-      for (const skipped of mapping.skipped) {
+      mapping.skipped.forEach((skipped, index) => {
+        // A server whose name is empty still needs its own id: the index is the
+        // only part of the name that is unique then.
+        const label = skipped.name.trim() || String(index);
         notices.push({
-          id: `mcp-skip-${skipped.name}`,
+          id: `mcp-skip-${label}`,
           severity: "warning",
           title: `MCP server "${skipped.name}" was not injected`,
           description: skipped.reason,
         });
-      }
-      for (const warning of mapping.warnings) {
+      });
+      mapping.warnings.forEach((warning) => {
         notices.push({
           id: `mcp-warning-${warning.name}`,
           severity: "warning",
           title: `MCP server "${warning.name}": ${warning.reason}`,
         });
-      }
+      });
       if (mapping.servers.length > 0) {
         try {
           mcpExtension = await createMcpExtensionFile(mapping, { sessionId: input.sessionId });

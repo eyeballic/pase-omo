@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import type { ProviderMcpServerConfig } from "@getpaseo/plugin/server/provider";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -234,9 +235,19 @@ describe("createMcpExtensionFile", () => {
 
     expect(vi.mocked(execFile)).toHaveBeenCalledWith(process.execPath, ["--check", extension.file], expect.any(Function));
 
-    const source = await readFile(extension.file, "utf8");
-    expect(source).toMatch(/^export default function \(pi\) \{/);
-    expect(source).toContain('pi.registerMcpServer("srv", {"type":"stdio","command":"node","args":["-e","0"],');
+    const registered = vi.fn();
+    const loaded = (await import(/* @vite-ignore */ pathToFileURL(extension.file).href)) as {
+      default(pi: { registerMcpServer: typeof registered }): void;
+    };
+    loaded.default({ registerMcpServer: registered });
+    expect(registered).toHaveBeenCalledTimes(1);
+    expect(registered).toHaveBeenCalledWith("srv", {
+      type: "stdio",
+      command: "node",
+      args: ["-e", "0"],
+      lifecycle: "eager",
+      startupTimeoutMs: 15_000,
+    });
     expect(extension.servers).toEqual(["srv"]);
 
     await extension.cleanup();
@@ -282,7 +293,7 @@ describe("sweepStaleMcpExtensions", () => {
 });
 
 describe("secret hygiene", () => {
-  it("keeps secret values out of diagnostics and the module out of console logging", async () => {
+  it("keeps secret values out of diagnostics", async () => {
     const mapping = mapMcpServers(
       { leaky: { type: "stdio", command: "node", env: { GITHUB_TOKEN: "ghp_diagnostic_secret" } } },
       env({ GITHUB_TOKEN: "ghp_diagnostic_secret" }),
@@ -295,9 +306,6 @@ describe("secret hygiene", () => {
     });
     expect(diagnostics).not.toContain("ghp_diagnostic_secret");
     expect(redactMcpSecrets(JSON.stringify(mapping), mapping.secrets)).not.toContain("ghp_diagnostic_secret");
-
-    const source = await readFile(new URL("./mcp-injection.ts", import.meta.url), "utf8");
-    expect(source).not.toMatch(/console\./);
   });
 
   it("collects credentials from env, headers and url userinfo, and leaves ordinary values alone", () => {

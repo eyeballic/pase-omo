@@ -159,18 +159,34 @@ export function toProviderCommands(
 /**
  * The OmO prompt text a Paseo command invocation becomes.
  *
- * Skills are named `skill:<name>` by OmO and reached with `$<name>` or
- * `/skill:<name>`, so every form collapses to the one prompt OmO executes.
+ * A skill is listed as `skill:<name>` by OmO and reached with `$<name>` or
+ * `/skill:<name>`. An explicit `skill:` (or OmO's own `$name`) therefore always
+ * asks for the skill, even where a slash command shares its base name. Any other
+ * name follows the kind `toProviderCommands` published, so the row the user sees
+ * is the row that runs: an ambiguous base name published as a command stays
+ * `/name`.
  */
 export function promptCommand(records: readonly OmoCommandRecord[], name: string, args: string): string {
-  const normalized = name
-    .trim()
-    .replace(/^[$/]/, "")
-    .replace(/^skill:/, "");
-  const skill = records.some((record) => skillBaseName(record) === normalized);
-  const marker = skill ? `$${normalized}` : `/${normalized}`;
+  const trimmed = name.trim();
+  // `$name` is OmO's own skill syntax; a `skill:` prefix names one explicitly.
+  const dollar = trimmed.startsWith("$");
+  const prefixed = trimmed.replace(/^[$/]/, "");
+  const explicitSkill = dollar || prefixed.startsWith("skill:");
+  const base = prefixed.replace(/^skill:/, "");
+  const skill = explicitSkill || publishedKind(records, base) === "skill";
+  const marker = skill ? `$${base}` : `/${base}`;
   const rest = args.trim();
   return rest ? `${marker} ${rest}` : marker;
+}
+
+/** The kind the command list publishes for a base name: the first row wins. */
+function publishedKind(records: readonly OmoCommandRecord[], base: string): "command" | "skill" {
+  for (const record of records) {
+    const recordBase = skillBaseName(record);
+    if ((recordBase ?? record.name) !== base) continue;
+    return recordBase === undefined ? "command" : "skill";
+  }
+  return "command";
 }
 
 /** Paseo model ids are flat strings; OmO addresses a model by provider + id. */
@@ -1839,7 +1855,11 @@ export class OmoSession {
           this.compactionSeq += 1;
           this.compactionItemId = `compaction-${this.compactionSeq}`;
         }
-        this.publishCompaction("completed", event);
+        {
+          const failure = compactionFailure(event);
+          if (failure === undefined) this.publishCompaction("completed", event);
+          else this.publishCompactionError(failure);
+        }
         this.compactionItemId = undefined;
         return;
       case "continuation_error":
@@ -1938,6 +1958,19 @@ export class OmoSession {
       ...(reason !== undefined ? { trigger: reason === "manual" ? ("manual" as const) : ("auto" as const) } : {}),
       ...(status === "completed" && typeof preTokens === "number" ? { preTokens } : {}),
     });
+  }
+
+  /**
+   * Replace a compaction's loading row with its failure, under the same id.
+   *
+   * A compaction that never finished must not read as one that did; the id is
+   * reused so the row the user is watching becomes the error instead of a
+   * second row appearing next to a success.
+   */
+  private publishCompactionError(reason: string): void {
+    const id = this.compactionItemId;
+    if (id === undefined) return;
+    this.item({ type: "error", id, message: this.redact(`Compaction failed: ${reason}`) });
   }
 
   private handleConfigChanged(event: OmoEvent): void {
@@ -2335,6 +2368,21 @@ function messageToolCalls(content: unknown): Array<{ id: string; name: string; a
     calls.push({ id: value.id, name: value.name, arguments: value.arguments });
   }
   return calls;
+}
+
+/**
+ * Why a `compaction_end` reports no finished compaction, or undefined on success.
+ *
+ * OmO sends `result:null` with `errorMessage` when compaction failed and
+ * `aborted:true` when it was cancelled; only a `result` object means the
+ * conversation was actually compacted.
+ */
+export function compactionFailure(event: OmoEvent): string | undefined {
+  const error = typeof event.errorMessage === "string" ? event.errorMessage.trim() : "";
+  if (error) return error;
+  if (event.aborted === true) return "Compaction was cancelled";
+  if (event.result === null || event.result === undefined) return "Compaction did not complete";
+  return undefined;
 }
 
 export function usageOf(event: OmoEvent | undefined): ProviderUsage | undefined {

@@ -86,6 +86,27 @@ test("compact and autocompact are published exactly once as commands", async () 
   ]);
 });
 
+test("an ambiguous base name follows the published kind, and skill: still forces the skill", () => {
+  const commandFirst: OmoCommandRecord[] = [
+    { name: "foo", description: "Slash foo", syntax: "slash" },
+    { name: "skill:foo", description: "The foo skill", source: "skill", syntax: "dollar" },
+  ];
+  expect(toProviderCommands(commandFirst)[0]).toEqual({ name: "foo", description: "Slash foo", kind: "command" });
+  expect(promptCommand(commandFirst, "/foo", "")).toBe("/foo");
+  expect(promptCommand(commandFirst, "foo", "")).toBe("/foo");
+  expect(promptCommand(commandFirst, "/foo", "arg")).toBe("/foo arg");
+  expect(promptCommand(commandFirst, "/skill:foo", "")).toBe("$foo");
+  expect(promptCommand(commandFirst, "skill:foo", "arg")).toBe("$foo arg");
+  expect(promptCommand(commandFirst, "$foo", "")).toBe("$foo");
+
+  const skillFirst: OmoCommandRecord[] = [
+    { name: "skill:bar", description: "The bar skill", source: "skill", syntax: "dollar" },
+    { name: "bar", description: "Slash bar", syntax: "slash" },
+  ];
+  expect(toProviderCommands(skillFirst)[0]).toEqual({ name: "bar", description: "The bar skill", kind: "skill" });
+  expect(promptCommand(skillFirst, "/bar", "")).toBe("$bar");
+});
+
 test("skill rows carry kind skill and no published name repeats", () => {
   const records: OmoCommandRecord[] = [
     { name: "skill:foo", description: "The foo skill", source: "skill", syntax: "dollar" },

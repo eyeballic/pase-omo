@@ -9,7 +9,7 @@ import { agentDir } from "./omo-store.js";
 /**
  * Paseo's `mcpServers` mapped onto OmO's extension contract.
  *
- * Phase 0 measured the boundary (`docs/reports/thin-provider-phase0.md`):
+ * Phase 0 measured the boundary (workbench `omo/docs/reports/thin-provider-phase0.md`):
  * `pi.registerMcpServer` expands nothing, accepts no `type:"sse"`, and treats
  * any invalid declaration as a failure of the whole extension. So every value
  * is final here, only valid servers reach the file, and nothing is left for
@@ -187,6 +187,10 @@ function mapOne(value: unknown, env: Readonly<Record<string, string>>, secrets: 
  * Keys `mcp.json` defines under `agentDir`. OmO gives the user's own file
  * precedence over an extension declaration, so an overlapping name still
  * injects - the warning is what tells the user their copy is the one in use.
+ *
+ * Project shadowing (`.senpi/mcp.json`, imported `.mcp.json`) is not checked:
+ * OmO reads those only for a trusted project, and this process cannot see that
+ * trust decision, so a warning would be a guess.
  */
 function globalMcpServerNames(env: Readonly<Record<string, string>>): Set<string> {
   try {
@@ -224,10 +228,6 @@ export function mapMcpServers(
     // Phase 0 A1: OmO accepts any name at all, so a name usable as a tool
     // prefix is this module's job.
     const sanitized = name.replace(/[^A-Za-z0-9_-]/g, "_");
-    if (!sanitized) {
-      skipped.push({ name: rawName, reason: "server name is empty after sanitizing" });
-      continue;
-    }
     const mapped = mapOne(rawConfig as unknown, env, secrets);
     if ("reason" in mapped) {
       skipped.push({ name: sanitized, reason: mapped.reason });
@@ -373,10 +373,9 @@ export async function sweepStaleMcpExtensions(
     try {
       await rm(path, { recursive: true, force: true });
       removed.push(path);
-    } catch (error) {
-      // Another sweep won the race; only ENOENT is expected, and a directory
-      // that is still there is retried by the next sweep.
-      if ((error as { code?: string }).code !== "ENOENT") continue;
+    } catch {
+      // Another sweep won the race; a directory that is still there is retried
+      // by the next sweep.
     }
   }
   return removed;

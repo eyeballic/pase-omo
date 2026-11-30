@@ -146,11 +146,54 @@ test("c: an automatic compaction maps to the auto trigger", () => {
   const { session, events } = harness();
 
   session["handleEvent"]({ type: "compaction_start", reason: "threshold" });
-  session["handleEvent"]({ type: "compaction_end", reason: "threshold", result: null, aborted: true });
+  session["handleEvent"]({ type: "compaction_end", reason: "threshold", result: { tokensBefore: 12_000 }, aborted: false });
 
   const rows = compactionRows(events);
   expect(rows.map((row) => row.status)).toEqual(["loading", "completed"]);
   expect(rows[0]?.trigger).toBe("auto");
+});
+
+test("c: a failed compaction replaces its loading row with an error", () => {
+  const { session, events } = harness();
+
+  session["handleEvent"]({ type: "compaction_start", reason: "threshold" });
+  session["handleEvent"]({
+    type: "compaction_end",
+    reason: "threshold",
+    result: null,
+    aborted: false,
+    errorMessage: "quota exceeded",
+  });
+
+  expect(compactionRows(events).map((row) => row.status)).toEqual(["loading"]);
+  const errors = items(events).filter((item) => item.type === "error");
+  expect(errors).toHaveLength(1);
+  expect(errors[0]?.id).toBe(compactionRows(events)[0]?.id);
+  expect(errors[0]?.type === "error" ? errors[0].message : "").toContain("quota exceeded");
+});
+
+test("c: an aborted compaction is an error, never a completed row", () => {
+  const { session, events } = harness();
+
+  session["handleEvent"]({ type: "compaction_start", reason: "manual" });
+  session["handleEvent"]({ type: "compaction_end", reason: "manual", result: null, aborted: true });
+
+  expect(compactionRows(events).map((row) => row.status)).toEqual(["loading"]);
+  const errors = items(events).filter((item) => item.type === "error");
+  expect(errors).toHaveLength(1);
+  expect(errors[0]?.id).toBe(compactionRows(events)[0]?.id);
+  expect(errors[0]?.type === "error" ? errors[0].message : "").toContain("cancelled");
+});
+
+test("c: an end without a result and without an error is not a completed row", () => {
+  const { session, events } = harness();
+
+  session["handleEvent"]({ type: "compaction_end", reason: "threshold" });
+
+  expect(compactionRows(events).map((row) => row.status)).toEqual([]);
+  const errors = items(events).filter((item) => item.type === "error");
+  expect(errors).toHaveLength(1);
+  expect(errors[0]?.type === "error" ? errors[0].message : "").toContain("did not complete");
 });
 
 test("d: a failing compact adds one error row and the session keeps working", async () => {

@@ -392,6 +392,37 @@ describe("session lifetime", () => {
     });
   });
 
+  it("publishes one notice per skipped or warned server and still injects its valid neighbor", async () => {
+    const { connection, events } = await connect();
+    await openSession(connection, {
+      sessionId: "mcp-notices",
+      config: {
+        mcpServers: {
+          broken: { type: "stdio", args: ["-e", "0"] } as unknown as ProviderMcpServerConfig,
+          working: { type: "stdio", command: "node", args: ["-e", "0"] },
+          "a.b": { type: "http", url: "https://example.test/first" },
+          "a/b": { type: "http", url: "https://example.test/second" },
+          "": { type: "http", url: "https://example.test/empty" },
+          "   ": { type: "http", url: "https://example.test/blank" },
+        },
+      },
+    });
+
+    const published = notices(events);
+    const ids = published.map((notice) => notice.id);
+    expect(published).toHaveLength(4);
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(published.find((notice) => notice.id === "mcp-skip-broken")).toMatchObject({ severity: "warning" });
+    expect(ids.filter((id) => /^mcp-skip-\d+$/.test(id))).toHaveLength(2);
+    expect(ids).toContain("mcp-warning-a_b");
+
+    const source = await readFile(mcpExtensionArg(sessionProcess().options.args), "utf8");
+    expect(source).toContain('pi.registerMcpServer("working"');
+    expect(source).toContain('pi.registerMcpServer("a_b"');
+    expect(source).not.toContain("broken");
+    expect(source).not.toContain("example.test/second");
+  });
+
   it("reuses the same extension file across suspend and resume in one process", async () => {
     const mapping = mapMcpServers({ probe: { type: "stdio", command: "node", args: ["-e", "0"] } }, { OMO_CODING_AGENT_DIR: agentDir });
     const extension = await createMcpExtensionFile(mapping, { sessionId: "resume-1" });
