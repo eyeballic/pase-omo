@@ -8,13 +8,16 @@ import type { RpcPeer } from "./chat-bridge.js";
 
 let home: string;
 beforeEach(async () => {
+  // Keep ambient Paseo env out of the fallback test; env-identity cases stub it.
+  vi.stubEnv("PASEO_AGENT_ID", "");
+  vi.stubEnv("PASEO_WORKSPACE_ID", "");
   home = await mkdtemp(join(tmpdir(), "workers-tool-"));
   await mkdir(join(home, "agents", "project"), { recursive: true });
   await writeFile(join(home, "agents", "project", "parent.json"), JSON.stringify({
     id: "agent", workspaceId: "workspace", provider: "omo", persistence: { sessionId: "exact-session" },
   }));
 });
-afterEach(async () => { await rm(home, { recursive: true, force: true }); });
+afterEach(async () => { vi.unstubAllEnvs(); await rm(home, { recursive: true, force: true }); });
 
 function capture(options?: Parameters<typeof registerWorkersTool>[1]) {
   const api = { registerTool: vi.fn() };
@@ -26,6 +29,29 @@ function capture(options?: Parameters<typeof registerWorkersTool>[1]) {
 }
 it("default extension registers typed parameters", () => {
   expect(capture().parameters).toBe(WorkersToolParams);
+});
+it("prefers the injected Paseo agent identity over the session id", async () => {
+  vi.stubEnv("PASEO_AGENT_ID", "env-agent");
+  vi.stubEnv("PASEO_WORKSPACE_ID", "env-workspace");
+  await writeFile(join(home, "agents", "project", "env-agent.json"), JSON.stringify({
+    id: "env-agent", workspaceId: "env-workspace", provider: "omo-mcp", runtimeInfo: { sessionId: "env-session" }, config: { model: "env-model" },
+  }));
+  const peer: RpcPeer = { connect: vi.fn(async () => {}), close: vi.fn(async () => {}), invokePluginRpc: vi.fn(async () => ({ workers: [] })) };
+  const tool = capture({ home, url: "ws://127.0.0.1:6779/ws", createPeer: () => peer });
+  const getSessionId = vi.fn(() => "exact-session");
+  const list = await tool.execute("call", { action: "list" }, undefined, undefined, { sessionManager: { getSessionId } });
+  expect(list.isError).toBeUndefined();
+  expect(peer.invokePluginRpc).toHaveBeenCalledWith(PLUGIN_ID, "workers.list", { agentId: "env-agent", workspaceId: "env-workspace" });
+  expect(getSessionId).not.toHaveBeenCalled();
+});
+it("falls back to the session id when only one env identity key is present", async () => {
+  vi.stubEnv("PASEO_AGENT_ID", "env-agent");
+  const peer: RpcPeer = { connect: vi.fn(async () => {}), close: vi.fn(async () => {}), invokePluginRpc: vi.fn(async () => ({ workers: [] })) };
+  const tool = capture({ home, url: "ws://127.0.0.1:6779/ws", createPeer: () => peer });
+  const getSessionId = vi.fn(() => "exact-session");
+  await tool.execute("call", { action: "list" }, undefined, undefined, { sessionManager: { getSessionId } });
+  expect(getSessionId).toHaveBeenCalledOnce();
+  expect(peer.invokePluginRpc).toHaveBeenCalledWith(PLUGIN_ID, "workers.list", { agentId: "agent", workspaceId: "workspace" });
 });
 it("invokes the actual registered launch/list/cancel/get tool using current session metadata", async () => {
   const record = {

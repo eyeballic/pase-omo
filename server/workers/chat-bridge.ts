@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { readdir, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import { z } from "zod";
 import { PLUGIN_ID } from "../../shared/ids.js";
@@ -41,25 +41,78 @@ const MetadataSchema = z.object({
   persistence: z.object({ sessionId: z.string().optional() }).nullish(),
   config: z.object({ model: text.optional() }).optional(),
 });
+type Metadata = z.infer<typeof MetadataSchema>;
+/** Both OmO providers share one on-disk session store; only these may own workers. */
+const SESSION_PROVIDERS = new Set(["omo", "omo-mcp"]);
 
-export async function resolveSessionOwner(home: string, sessionId: string) {
-  text.parse(sessionId);
+/** The legacy `plugin:` envelope keeps the session file inside the session id. */
+function envelopeSessionFile(sessionId: string): string | null {
+  if (!sessionId.startsWith("plugin:")) return null;
+  let parsed: unknown;
+  try { parsed = JSON.parse(sessionId.slice("plugin:".length)) as unknown; }
+  catch { return null; }
+  const file = (parsed as { data?: { sessionFile?: unknown } } | null)?.data?.sessionFile;
+  return typeof file === "string" && file.length > 0 ? file : null;
+}
+
+/** `2026-09-15T00-00-00_<id>.jsonl` → `<id>`; a name without a stamp is the id. */
+function sessionIdOfFile(file: string): string {
+  const name = basename(file).replace(/\.jsonl$/i, "");
+  const underscore = name.indexOf("_");
+  return underscore >= 0 ? name.slice(underscore + 1) : name;
+}
+
+/** One session identity in both stored shapes: a raw id, or an envelope file. */
+type SessionIdentity = { id: string; file: string | null };
+function sessionIdentity(sessionId: string): SessionIdentity {
+  const file = envelopeSessionFile(sessionId);
+  return file === null ? { id: sessionId, file: null } : { id: sessionIdOfFile(file), file };
+}
+
+async function readAgentRecords(home: string): Promise<Array<{ fileName: string; metadata: Metadata }>> {
   const root = join(home, "agents");
-  const matches: z.infer<typeof MetadataSchema>[] = [];
-  // Directory order and timestamps have no authority over session ownership.
-  for (const directory of await readdir(root, { withFileTypes: true })) {
+  const directories = await readdir(root, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") throw new BridgeError("SESSION_MAPPING", `No persisted Paseo agents under ${root}`);
+    throw error;
+  });
+  const records: Array<{ fileName: string; metadata: Metadata }> = [];
+  for (const directory of directories) {
     if (!directory.isDirectory()) continue;
     for (const file of await readdir(join(root, directory.name), { withFileTypes: true })) {
       if (!file.isFile() || !file.name.endsWith(".json")) continue;
       const metadata = MetadataSchema.parse(JSON.parse(await readFile(join(root, directory.name, file.name), "utf8")));
-      if (metadata.provider === "omo" &&
-          (metadata.runtimeInfo?.sessionId === sessionId || metadata.persistence?.sessionId === sessionId)) matches.push(metadata);
+      records.push({ fileName: file.name, metadata });
     }
+  }
+  return records;
+}
+
+export async function resolveSessionOwner(home: string, sessionId: string) {
+  text.parse(sessionId);
+  const wanted = sessionIdentity(sessionId);
+  const matches: Metadata[] = [];
+  // Directory order and timestamps have no authority over session ownership.
+  for (const { metadata } of await readAgentRecords(home)) {
+    if (!SESSION_PROVIDERS.has(metadata.provider)) continue;
+    const identities = [metadata.runtimeInfo?.sessionId, metadata.persistence?.sessionId]
+      .filter((value): value is string => typeof value === "string" && value.length > 0)
+      .map(sessionIdentity);
+    if (identities.some(identity => identity.id === wanted.id || (wanted.file !== null && identity.file === wanted.file))) matches.push(metadata);
   }
   const [match] = matches;
   if (matches.length !== 1 || !match) throw new BridgeError("SESSION_MAPPING", `Expected one persisted OmO agent for the exact session; found ${matches.length}`);
   if (!match.workspaceId) throw new BridgeError("SESSION_MAPPING", "Matched agent has no workspaceId");
   return { agentId: match.id, workspaceId: match.workspaceId, model: match.config?.model };
+}
+
+/** Env identity names the record directly; the persisted workspace must agree. */
+export async function resolveAgentOwner(home: string, agentId: string, workspaceId: string) {
+  text.parse(agentId);
+  text.parse(workspaceId);
+  const record = (await readAgentRecords(home)).find(entry => entry.fileName === `${agentId}.json` && entry.metadata.id === agentId);
+  if (!record) throw new BridgeError("SESSION_MAPPING", `No persisted OmO agent named ${agentId} under ${join(home, "agents")}`);
+  if (record.metadata.workspaceId !== workspaceId) throw new BridgeError("SESSION_MAPPING", `Persisted agent ${agentId} belongs to another workspace`);
+  return { agentId, workspaceId, model: record.metadata.config?.model };
 }
 
 export async function resolveDaemonUrl(home: string, explicit?: string): Promise<string> {
@@ -113,9 +166,13 @@ export async function invokeWorkers(request: WorkerRequest, owner: WorkerOwner, 
   const timeoutMs = z.number().int().min(1).max(300_000).parse(options.timeoutMs ?? 30_000);
   const home = options.home ?? process.env.PASEO_HOME ?? join(homedir(), ".paseo");
   if (options.signal?.aborted) throw new BridgeError("ABORTED", "Paseo workers request aborted");
-  const resolved = "sessionId" in owner
-    ? await resolveSessionOwner(home, owner.sessionId)
-    : z.object({ agentId: text, workspaceId: text }).strict().parse(owner);
+  let resolved: { agentId: string; workspaceId: string; model?: string | undefined };
+  if ("sessionId" in owner) {
+    resolved = await resolveSessionOwner(home, owner.sessionId);
+  } else {
+    const identity = z.object({ agentId: text, workspaceId: text }).strict().parse(owner);
+    resolved = await resolveAgentOwner(home, identity.agentId, identity.workspaceId);
+  }
   const identity = { agentId: resolved.agentId, workspaceId: resolved.workspaceId };
   const contract = { launch: launchWorkersRpc, list: listWorkersRpc, cancel: cancelWorkerRpc, get: getWorkerRpc }[parsed.action];
   const input = contract.input.parse(parsed.action === "launch"

@@ -27,7 +27,10 @@ export function registerWorkersTool(pi: Pick<ExtensionAPI, "registerTool">, opti
       ctx: { readonly sessionManager: Pick<ExtensionContext["sessionManager"], "getSessionId"> },
     ) {
       try {
-        const output = await invokeWorkers(params, { sessionId: ctx.sessionManager.getSessionId() }, { ...options, signal });
+        const agentId = process.env.PASEO_AGENT_ID;
+        const workspaceId = process.env.PASEO_WORKSPACE_ID;
+        const owner = agentId && workspaceId ? { agentId, workspaceId } : { sessionId: ctx.sessionManager.getSessionId() };
+        const output = await invokeWorkers(params, owner, { ...options, signal });
         return { content: [{ type: "text" as const, text: JSON.stringify(output) }], details: output };
       } catch (error) {
         const output = bridgeErrorJson(error);
