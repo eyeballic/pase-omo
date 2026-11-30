@@ -390,7 +390,7 @@ function createOmoConnection(capabilities: readonly string[], features: OmoProvi
         const session = requireSession(input.sessionId);
         if (input.prompt.input.type === "command") {
           const args = input.prompt.input.arguments.trim();
-          const text = `/${input.prompt.input.name}${args ? ` ${args}` : ""}`;
+          const text = session.commandText(input.prompt.input.name, args);
           session.prompt(input.prompt.clientMessageId, text, [], input.prompt.delivery === "steer");
           return;
         }

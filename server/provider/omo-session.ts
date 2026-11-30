@@ -3,6 +3,7 @@ import { existsSync, mkdirSync } from "node:fs";
 import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type {
+  ProviderCommand,
   ProviderConfigState,
   ProviderEvent,
   ProviderModel,
@@ -100,6 +101,70 @@ export interface OmoCommandRecord {
   name: string;
   description?: string;
   syntax?: string;
+  source?: string;
+}
+
+/** Commands Paseo shows that OmO does not list in `get_commands`. */
+const BUILTIN_COMMANDS: readonly ProviderCommand[] = [
+  { name: "compact", description: "Compact the conversation", kind: "command" },
+  { name: "autocompact", description: "Toggle automatic compaction", kind: "command" },
+];
+
+/** A skill row is named `skill:<name>` and is invoked with `$<name>`. */
+function skillBaseName(record: OmoCommandRecord): string | undefined {
+  const isSkill = record.syntax === "dollar" || record.source === "skill" || record.name.startsWith("skill:");
+  return isSkill ? record.name.replace(/^skill:/, "") : undefined;
+}
+
+/** The Paseo command list for one OmO `get_commands` reply. */
+export function toProviderCommands(
+  records: readonly OmoCommandRecord[],
+  log?: (message: string) => void,
+): ProviderCommand[] {
+  const rows: ProviderCommand[] = [];
+  const published = new Set<string>();
+  const logged = new Set<string>();
+  for (const record of records) {
+    const base = skillBaseName(record);
+    const name = base ?? record.name;
+    if (!name) continue;
+    if (published.has(name)) {
+      if (!logged.has(name)) {
+        logged.add(name);
+        log?.(`command ${name} published once: duplicate ${record.name} ignored`);
+      }
+      continue;
+    }
+    published.add(name);
+    rows.push({
+      name,
+      description: record.description ?? `OmO ${name}`,
+      kind: base === undefined ? "command" : "skill",
+    });
+  }
+  for (const command of BUILTIN_COMMANDS) {
+    if (published.has(command.name)) continue;
+    published.add(command.name);
+    rows.push(command);
+  }
+  return rows;
+}
+
+/**
+ * The OmO prompt text a Paseo command invocation becomes.
+ *
+ * Skills are named `skill:<name>` by OmO and reached with `$<name>` or
+ * `/skill:<name>`, so every form collapses to the one prompt OmO executes.
+ */
+export function promptCommand(records: readonly OmoCommandRecord[], name: string, args: string): string {
+  const normalized = name
+    .trim()
+    .replace(/^[$/]/, "")
+    .replace(/^skill:/, "");
+  const skill = records.some((record) => skillBaseName(record) === normalized);
+  const marker = skill ? `$${normalized}` : `/${normalized}`;
+  const rest = args.trim();
+  return rest ? `${marker} ${rest}` : marker;
 }
 
 /** Paseo model ids are flat strings; OmO addresses a model by provider + id. */
@@ -889,7 +954,7 @@ export class OmoSession {
     }
     try {
       const commands = await this.proc.call<{ commands: OmoCommandRecord[] }>("get_commands", {}, 60_000);
-      this.commands = (commands.commands ?? []).filter((command) => command.syntax !== "dollar");
+      this.commands = commands.commands ?? [];
     } catch (error) {
       this.log(`get_commands failed: ${describe(error)}`);
     }
@@ -899,11 +964,13 @@ export class OmoSession {
     this.emit({
       type: "session.commands",
       sessionId: this.sessionId,
-      commands: this.commands.map((command) => ({
-        name: command.name,
-        description: command.description ?? `OmO ${command.name}`,
-      })),
+      commands: toProviderCommands(this.commands, (message) => this.log(message)),
     });
+  }
+
+  /** The prompt text a Paseo command invocation sends to OmO. */
+  commandText(name: string, args: string): string {
+    return promptCommand(this.commands, name, args);
   }
 
   configState(): ProviderConfigState {
