@@ -13,6 +13,7 @@ import type {
   ProviderSetting,
   ProviderThinkingOption,
   ProviderTimelineItem,
+  ProviderUsage,
 } from "@getpaseo/plugin/server/provider";
 import type { ApprovalResponse, PendingApprovalRequest } from "../../shared/approval.js";
 import type { OmoProviderFeatures } from "./provider.js";
@@ -810,6 +811,9 @@ export class OmoSession {
       }
       this.emit({ type: "session.config", sessionId: this.sessionId, config: this.configState() });
       this.publishCommands();
+      // A reopened conversation already has a live context window; publish it
+      // before the first turn so the footer starts from the real numbers.
+      await this.refreshContextUsage();
       if (history === "replay") await this.replay();
       // Paseo sends the first turn on `session.ready`, so the servers have to be
       // attaching before it is published or the turn can race their tools.
@@ -1554,8 +1558,42 @@ export class OmoSession {
     this.emit({ type: "session.turn", sessionId: this.sessionId, turnId, state: "completed" });
     const usage = usageOf(event);
     if (usage) this.emit({ type: "session.usage", sessionId: this.sessionId, turnId, usage });
+    // The turn's own usage says nothing about how full the window is now; OmO
+    // only answers that from its stats, so read it for this turn's footer.
+    // todo 13 calls the same refresh after compaction.
+    void this.refreshContextUsage(turnId);
     const persistence = this.persistence();
     if (persistence) this.emit({ type: "session.persistence", sessionId: this.sessionId, persistence });
+  }
+
+  /**
+   * Publish how much of the context window the conversation currently occupies.
+   *
+   * OmO reports `contextUsage: null` when it has no window to measure (a fresh
+   * session, or one whose model declares none). That is not zero percent: omit
+   * the event entirely so Paseo keeps showing its previous/absent figure.
+   */
+  private async refreshContextUsage(turnId?: string): Promise<void> {
+    let data: { contextUsage?: unknown };
+    try {
+      data = await this.proc.call<{ contextUsage?: unknown }>("get_session_stats", {}, 60_000);
+    } catch (error) {
+      this.log(`get_session_stats failed: ${describe(error)}`);
+      return;
+    }
+    const raw = data?.contextUsage;
+    if (typeof raw !== "object" || raw === null) return;
+    const context = raw as Json;
+    if (typeof context.tokens !== "number" || typeof context.contextWindow !== "number") return;
+    this.emit({
+      type: "session.usage",
+      sessionId: this.sessionId,
+      ...(turnId !== undefined ? { turnId } : {}),
+      usage: {
+        contextWindowUsedTokens: context.tokens,
+        contextWindowMaxTokens: context.contextWindow,
+      },
+    });
   }
 
   private handleConfigChanged(event: OmoEvent): void {
@@ -1950,7 +1988,7 @@ function messageToolCalls(content: unknown): Array<{ id: string; name: string; a
   return calls;
 }
 
-function usageOf(event: OmoEvent | undefined): { inputTokens?: number; outputTokens?: number } | undefined {
+export function usageOf(event: OmoEvent | undefined): ProviderUsage | undefined {
   if (!event) return undefined;
   const messages = event.messages;
   if (!Array.isArray(messages)) return undefined;
@@ -1962,10 +2000,18 @@ function usageOf(event: OmoEvent | undefined): { inputTokens?: number; outputTok
     const value = usage as Json;
     const input = typeof value.input === "number" ? value.input : undefined;
     const output = typeof value.output === "number" ? value.output : undefined;
-    if (input === undefined && output === undefined) continue;
+    const cached = typeof value.cacheRead === "number" ? value.cacheRead : undefined;
+    // OmO nests the price under `cost`; anything but a number stays unpublished
+    // so Paseo never renders a string as a cost.
+    const cost = value.cost;
+    const total = typeof cost === "object" && cost !== null ? (cost as Json).total : undefined;
+    const totalCostUsd = typeof total === "number" ? total : undefined;
+    if (input === undefined && output === undefined && cached === undefined && totalCostUsd === undefined) continue;
     return {
       ...(input !== undefined ? { inputTokens: input } : {}),
       ...(output !== undefined ? { outputTokens: output } : {}),
+      ...(cached !== undefined ? { cachedInputTokens: cached } : {}),
+      ...(totalCostUsd !== undefined ? { totalCostUsd } : {}),
     };
   }
   return undefined;
