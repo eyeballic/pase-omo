@@ -86,6 +86,8 @@ async function fixture() {
     provider: "omo",
     cwd,
     title: null,
+    background: false,
+    metadata: {},
   };
   return { agent, saveRun, saveAgentRecord };
 }

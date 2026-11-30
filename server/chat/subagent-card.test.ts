@@ -44,6 +44,8 @@ const agent: PluginHookAgent = {
   provider: "omo-native",
   cwd: "/ignored/by/the/mock",
   title: null,
+  background: false,
+  metadata: {},
 };
 
 function context(): PluginHookContext {

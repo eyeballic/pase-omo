@@ -33,6 +33,8 @@ const agent = {
   provider: "omo",
   cwd: "E:/project",
   title: null,
+  background: false,
+  metadata: {},
 } satisfies PluginHookAgent;
 
 const row = (updatedAt: string): DagRow => ({
