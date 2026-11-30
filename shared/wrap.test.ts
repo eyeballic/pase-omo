@@ -10,6 +10,7 @@ import {
   summarizeHarness,
   toWrapRow,
   wrapPluginItems,
+  wrapUserMessageItems,
 } from "./wrap";
 
 const COMPACTION = "Context remains above the compaction threshold because compaction did not complete";
@@ -87,6 +88,16 @@ it("gives each of several pure wraps its own id off the source", () => {
   });
   expect(result?.items.map((item) => item.id)).toEqual(["user-1-wrap-0", "user-1-wrap-1"]);
   expect(result?.items[1]?.data.badge).toBe("Memory");
+});
+
+it("drops the submitted row of a pure harness prompt instead of drawing it twice", () => {
+  expect(wrapUserMessageItems({ id: "user-1-entry", text: TASK, clientMessageId: "c1", messageId: "entry-1" })).toEqual({
+    items: [],
+  });
+});
+
+it("still wraps a pure harness row the provider did not split", () => {
+  expect(wrapUserMessageItems({ id: "user-1", text: TASK })?.items).toHaveLength(1);
 });
 
 it("titles unknown omo- tags from the last path segment", () => {
