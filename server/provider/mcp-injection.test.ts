@@ -21,13 +21,25 @@ import {
 } from "./mcp-injection.js";
 
 let agentRoot: string;
+let tmpRoot: string;
+let previousTmp: string | undefined;
 
 beforeEach(async () => {
+  // These cases create machine-wide fixture directories. A provider connection
+  // opened by another test file sweeps that same root for stale MCP extension
+  // directories, so a private root is what keeps the fixtures from being swept
+  // as if they were garbage from a crashed run.
+  tmpRoot = await mkdtemp(join(tmpdir(), "omo-mcp-tmp-"));
+  previousTmp = process.env.TMPDIR;
+  process.env.TMPDIR = tmpRoot;
   agentRoot = await mkdtemp(join(tmpdir(), "omo-mcp-agent-"));
 });
 
 afterEach(async () => {
+  if (previousTmp === undefined) delete process.env.TMPDIR;
+  else process.env.TMPDIR = previousTmp;
   await rm(agentRoot, { recursive: true, force: true });
+  await rm(tmpRoot, { recursive: true, force: true });
 });
 
 function env(extra: Record<string, string> = {}): Record<string, string> {
