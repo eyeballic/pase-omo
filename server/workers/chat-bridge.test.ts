@@ -118,6 +118,14 @@ it("normalizes config and explicit endpoints without accepting URL secrets", asy
   expect(await resolveDaemonUrl(home, "https://localhost:7000")).toBe("wss://localhost:7000/ws");
   await expect(resolveDaemonUrl(home, "ws://user:secret@localhost:7000")).rejects.toMatchObject({ code: "ENDPOINT" });
 });
+it("uses the first address of a multi-address daemon listen list", async () => {
+  await writeFile(
+    join(home, "config.json"),
+    JSON.stringify({ daemon: { listen: "127.0.0.1:6779,192.168.10.51:6779" } }),
+  );
+
+  expect(await resolveDaemonUrl(home)).toBe("ws://127.0.0.1:6779/ws");
+});
 it("inherits only the persisted parent model and preserves explicit worker models", async () => {
   const rpc = peer();
   await invokeWorkers({ action: "launch", repoRoot: "repo", workers: [

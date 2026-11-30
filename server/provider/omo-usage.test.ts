@@ -198,14 +198,14 @@ test("a null contextUsage still publishes no context fields alongside the turn u
   expect(usageEvents(events)[0]?.usage).not.toHaveProperty("contextWindowUsedTokens");
 });
 
-test("contextUsage from get_session_stats rides the completed turn", async () => {
+test("contextUsage from get_session_stats rides the completed turn without dropping its tokens", async () => {
   const { session, events } = turnHarness({
     contextUsage: { tokens: 22429, contextWindow: 1048576, percent: 2 },
   });
 
   session["completeTurn"]({
     type: "agent_end",
-    messages: [{ role: "assistant", usage: { input: 10, output: 5 } }],
+    messages: [{ role: "assistant", usage: { input: 10, output: 5, cacheRead: 3, cost: { total: 0.25 } } }],
   });
 
   await vi.waitFor(() => expect(usageEvents(events)).toHaveLength(2));
@@ -214,7 +214,38 @@ test("contextUsage from get_session_stats rides the completed turn", async () =>
     type: "session.usage",
     sessionId: "agent-1",
     turnId: "turn-1",
-    usage: { contextWindowUsedTokens: 22429, contextWindowMaxTokens: 1048576 },
+    usage: {
+      inputTokens: 10,
+      outputTokens: 5,
+      cachedInputTokens: 3,
+      totalCostUsd: 0.25,
+      contextWindowUsedTokens: 22429,
+      contextWindowMaxTokens: 1048576,
+    },
+  });
+  expect(usageEvents(events).at(-1)?.usage).toMatchObject({ inputTokens: 10, outputTokens: 5 });
+});
+
+test("the context refresh keeps earlier cached and cost figures visible", async () => {
+  const { session, events } = turnHarness({
+    contextUsage: { tokens: 599, contextWindow: 1048576, percent: 0 },
+  });
+
+  session["handleEvent"]({
+    type: "message_end",
+    message: { role: "assistant", usage: { input: 21725, output: 82, cacheRead: 2560, cost: { total: 0.00331563 } } },
+  });
+  session["handleEvent"]({ type: "agent_end" });
+
+  await vi.waitFor(() => expect(usageEvents(events)).toHaveLength(2));
+  const last = usageEvents(events).at(-1)?.usage;
+  expect(last).toEqual<Partial<ProviderUsage>>({
+    inputTokens: 21725,
+    outputTokens: 82,
+    cachedInputTokens: 2560,
+    totalCostUsd: 0.00331563,
+    contextWindowUsedTokens: 599,
+    contextWindowMaxTokens: 1048576,
   });
 });
 

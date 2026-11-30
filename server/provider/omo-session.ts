@@ -727,6 +727,8 @@ export class OmoSession {
   private turnOutputTokens: number | undefined;
   /** The last assistant message's usage, which is where a real turn carries it. */
   private turnUsage: ProviderUsage | undefined;
+  /** The last published turn usage; Paseo keeps one usage slot, so a context reading must repeat it. */
+  private lastTurnUsage: ProviderUsage | undefined;
 
   constructor(options: OmoSessionOptions) {
     this.options = options;
@@ -1905,7 +1907,10 @@ export class OmoSession {
       state: "completed",
       ...(metrics.length > 0 ? { metrics } : {}),
     });
-    if (usage) this.emit({ type: "session.usage", sessionId: this.sessionId, turnId, usage });
+    if (usage) {
+      this.lastTurnUsage = usage;
+      this.emit({ type: "session.usage", sessionId: this.sessionId, turnId, usage });
+    }
     // The turn's own usage says nothing about how full the window is now; OmO
     // only answers that from its stats, so read it for this turn's footer.
     // todo 13 calls the same refresh after compaction.
@@ -1938,6 +1943,7 @@ export class OmoSession {
       sessionId: this.sessionId,
       ...(turnId !== undefined ? { turnId } : {}),
       usage: {
+        ...this.lastTurnUsage,
         contextWindowUsedTokens: context.tokens,
         contextWindowMaxTokens: context.contextWindow,
       },

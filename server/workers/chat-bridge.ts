@@ -121,6 +121,8 @@ export async function resolveDaemonUrl(home: string, explicit?: string): Promise
     const config = z.object({ daemon: z.object({ listen: text.optional() }).optional() })
       .parse(JSON.parse(await readFile(join(home, "config.json"), "utf8")));
     endpoint = config.daemon?.listen ?? "127.0.0.1:6767";
+    // A persisted listen may name several addresses; this home answers on the first.
+    endpoint = endpoint.split(",")[0]?.trim() || endpoint;
   }
   if (/^\d+$/.test(endpoint)) endpoint = `127.0.0.1:${endpoint}`;
   if (!/^(wss?|https?):\/\//.test(endpoint)) endpoint = `ws://${endpoint}`;
