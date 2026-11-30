@@ -29,6 +29,12 @@ type Json = Record<string, unknown>;
 
 const STREAM_FLUSH_MS = 60;
 
+/** Longest `open()`/`resume()` waits for injected MCP servers to connect. */
+export const MCP_CONNECT_TIMEOUT_MS = 15_000;
+
+/** Spacing of `get_loaded_surfaces` reads while the connect window is open. */
+const MCP_CONNECT_POLL_MS = 250;
+
 /**
  * How long a suspend waits for the old child to exit before moving on. `stop()`
  * closes stdin and kills after its own backstop, so this only bounds the case
@@ -733,8 +739,64 @@ export class OmoSession {
     this.emit({ type: "session.config", sessionId: this.sessionId, config: this.configState() });
     this.publishCommands();
     if (history === "replay") await this.replay();
+    // Paseo sends the first turn on `session.ready`, so the servers have to be
+    // attaching before it is published or the turn can race their tools.
+    await this.waitForInjectedMcp();
     this.emit({ type: "session.ready", requestId, sessionId: this.sessionId });
     this.scheduleTaskScan(TASK_POLL_ACTIVE_MS);
+  }
+
+  /**
+   * Wait, bounded, for this session's injected MCP servers to reach `connected`.
+   *
+   * Phase 0 E: `startupTimeoutMs` only bounds OmO's own wait; it does not move
+   * the moment a server connects, so the provider observes the real
+   * `get_loaded_surfaces` status instead. A server that reports a terminal
+   * failure is not waited on, a server that never settles costs one notice, and
+   * the session opens either way: an MCP failure never fails the session.
+   */
+  private async waitForInjectedMcp(): Promise<void> {
+    const names = this.mcpExtension?.servers ?? [];
+    if (names.length === 0) return;
+    const pending = new Set(names);
+    const connected = new Set<string>();
+    const deadline = Date.now() + MCP_CONNECT_TIMEOUT_MS;
+    for (;;) {
+      const data = await this.proc
+        .call<{ mcpServers?: Array<{ name?: unknown; status?: unknown }> }>("get_loaded_surfaces", {}, 60_000)
+        .catch(() => undefined);
+      const statusOf = new Map<string, unknown>();
+      for (const row of Array.isArray(data?.mcpServers) ? data.mcpServers : []) {
+        if (typeof row !== "object" || row === null) continue;
+        if (typeof row.name === "string") statusOf.set(row.name, row.status);
+      }
+      for (const name of [...pending]) {
+        const status = statusOf.get(name);
+        if (status === "connected") {
+          pending.delete(name);
+          connected.add(name);
+        } else if (status === "degraded" || status === "failed" || status === "error") {
+          // Terminal: this server will not connect during this window.
+          pending.delete(name);
+        }
+      }
+      if (pending.size === 0 || this.closed || Date.now() >= deadline) break;
+      await new Promise<void>((resolve) => setTimeout(resolve, MCP_CONNECT_POLL_MS));
+    }
+    if (this.closed) return;
+    const missing = names.filter((name) => !connected.has(name));
+    if (missing.length === 0) return;
+    this.emit({
+      type: "session.notice",
+      sessionId: this.sessionId,
+      notice: {
+        // `timeout` means servers were still attaching at the deadline;
+        // `incomplete` means every missing one had already reported a failure.
+        id: pending.size > 0 ? "mcp-connect-timeout" : "mcp-connect-incomplete",
+        severity: "warning",
+        title: `${missing.length === 1 ? "MCP server" : "MCP servers"} did not connect: ${missing.join(", ")}`,
+      },
+    });
   }
 
   // ------------------------------------------------------------- subagents
@@ -1116,6 +1178,9 @@ export class OmoSession {
     this.publishCommands();
     const persistence = this.persistence();
     if (persistence) this.emit({ type: "session.persistence", sessionId: this.sessionId, persistence });
+    // Repairs and updates call resume() directly, so the connect wait cannot
+    // live only in open().
+    await this.waitForInjectedMcp();
   }
 
   /**

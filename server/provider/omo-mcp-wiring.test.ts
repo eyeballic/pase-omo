@@ -12,6 +12,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
  */
 const harnessState = vi.hoisted(() => ({
   processes: [] as Array<{
+    processIndex: number;
     options: {
       args: string[];
       cwd: string;
@@ -24,10 +25,43 @@ const harnessState = vi.hoisted(() => ({
   }>,
   /** What the fake answers to `get_state`; a known sessionFile is persistence. */
   state: {} as Record<string, unknown>,
+  /**
+   * Per-child `get_loaded_surfaces` answer, keyed by spawn order and read
+   * count. Undefined falls back to reporting the child's own extension file
+   * servers as already connected, which is what the wiring tests expect.
+   */
+  surface: undefined as undefined | ((processIndex: number, callIndex: number) => unknown),
+  /** How many `get_loaded_surfaces` reads each fake child answered. */
+  surfaceCalls: [] as number[],
 }));
 
-vi.mock("./omo-process.js", () => {
+vi.mock("./omo-process.js", async () => {
+  const { readFileSync } = await import("node:fs");
+
+  function mcpExtensionPath(args: readonly string[]): string | undefined {
+    for (let index = 0; index < args.length; index += 1) {
+      const value = args[index + 1];
+      if (args[index] === "--extension" && value?.includes("paseo-omo-mcp-")) return value;
+    }
+    return undefined;
+  }
+
+  function connectedServers(args: readonly string[]): Array<{ name: string; status: string }> {
+    const path = mcpExtensionPath(args);
+    if (!path) return [];
+    try {
+      const source = readFileSync(path, "utf8");
+      return [...source.matchAll(/pi\.registerMcpServer\("([^"]+)"/g)].map((match) => ({
+        name: match[1] ?? "",
+        status: "connected",
+      }));
+    } catch {
+      return [];
+    }
+  }
+
   class OmoProcess {
+    readonly processIndex: number;
     started = false;
     stopped = false;
     readonly whenExited = Promise.resolve();
@@ -41,7 +75,17 @@ vi.mock("./omo-process.js", () => {
 
     constructor(options: OmoProcess["options"]) {
       this.options = options;
+      this.processIndex = harnessState.processes.length;
       harnessState.processes.push(this);
+      harnessState.surfaceCalls.push(0);
+    }
+
+    private loadedSurfaces(): unknown {
+      const callIndex = harnessState.surfaceCalls[this.processIndex] ?? 0;
+      harnessState.surfaceCalls[this.processIndex] = callIndex + 1;
+      const override = harnessState.surface?.(this.processIndex, callIndex);
+      if (override !== undefined) return override;
+      return { mcpServers: connectedServers(this.options.args) };
     }
 
     start(): void {
@@ -68,6 +112,7 @@ vi.mock("./omo-process.js", () => {
       if (command === "get_state") return harnessState.state;
       if (command === "get_messages") return { messages: [] };
       if (command === "get_entries") return { entries: [] };
+      if (command === "get_loaded_surfaces") return this.loadedSurfaces();
       throw new Error(`unexpected OmO command: ${command}`);
     }
   }
@@ -75,7 +120,7 @@ vi.mock("./omo-process.js", () => {
 });
 
 import { createMcpExtensionFile, mapMcpServers } from "./mcp-injection.js";
-import { OmoSession, type OmoSessionOptions, runtimeFailureMessage, selectWorkersExtension, workersExtensionPath } from "./omo-session.js";
+import { OmoSession, type OmoSessionOptions, MCP_CONNECT_TIMEOUT_MS, runtimeFailureMessage, selectWorkersExtension, workersExtensionPath } from "./omo-session.js";
 import { createOmoProvider } from "./provider.js";
 
 let agentDir: string;
@@ -88,6 +133,8 @@ const cleanups: Array<() => Promise<void>> = [];
 beforeEach(async () => {
   harnessState.processes.length = 0;
   harnessState.state = {};
+  harnessState.surface = undefined;
+  harnessState.surfaceCalls.length = 0;
   // Each connection sweeps its temp root for stale extension directories. A
   // private root keeps that sweep away from anyone else's machine-wide temp
   // state, including another test's fixtures.
@@ -206,6 +253,44 @@ async function openSession(
 
 function timeline(events: readonly ProviderEvent[]) {
   return events.filter((event): event is Extract<ProviderEvent, { type: "timeline.item" }> => event.type === "timeline.item");
+}
+
+function notices(events: readonly ProviderEvent[]) {
+  return events
+    .filter((event): event is Extract<ProviderEvent, { type: "session.notice" }> => event.type === "session.notice")
+    .map((event) => event.notice);
+}
+
+/** The wait only reads its own servers, so a fake file object is enough here. */
+function fakeExtension(sessionId: string, servers: string[]) {
+  return {
+    dir: `/tmp/paseo-omo-mcp-${sessionId}`,
+    file: `/tmp/paseo-omo-mcp-${sessionId}/mcp-extension.mjs`,
+    servers,
+    cleanup: async () => {},
+  };
+}
+
+/** Real timers still run under fake ones; this is how open() gets past real fs I/O. */
+const realSetTimeout: typeof setTimeout = setTimeout;
+
+async function settleRealIo(): Promise<void> {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    await new Promise<void>((resolve) => realSetTimeout(resolve, 5));
+  }
+}
+
+function completion(promise: Promise<void>): { done: boolean } {
+  const state = { done: false };
+  void promise.then(
+    () => {
+      state.done = true;
+    },
+    () => {
+      state.done = true;
+    },
+  );
+  return state;
 }
 
 describe("spawn arguments", () => {
@@ -460,6 +545,234 @@ describe("session lifetime", () => {
 
     const args = sessionProcess().options.args;
     expect(extensionArgs(args)).toEqual([workersExtensionPath()]);
+  });
+});
+
+describe("MCP connect wait", () => {
+  /** Every injected name connected on the first read. */
+  function allConnected(names: readonly string[]) {
+    return { mcpServers: names.map((name) => ({ name, status: "connected" })) };
+  }
+
+  it("A: open waits for the first connected read and publishes ready without a notice", async () => {
+    vi.useFakeTimers();
+    harnessState.surface = () => allConnected(["alpha", "beta"]);
+    const { session, events, failures } = directSession({
+      mcpExtension: fakeExtension("wait-a", ["alpha", "beta"]),
+    });
+
+    const opening = session.open("open-1", "skip");
+    const done = completion(opening);
+    await settleRealIo();
+    await vi.advanceTimersByTimeAsync(2_000);
+    await opening;
+
+    expect(done.done).toBe(true);
+    expect(harnessState.surfaceCalls[0]).toBe(1);
+    expect(events.some((event) => event.type === "session.ready")).toBe(true);
+    expect(notices(events)).toEqual([]);
+    expect(failures).toEqual([]);
+  });
+
+  it("B: open waits out a server that connects only just before the window closes", async () => {
+    vi.useFakeTimers();
+    let firstPoll: number | undefined;
+    harnessState.surface = () => {
+      firstPoll ??= Date.now();
+      const connected = Date.now() - firstPoll >= MCP_CONNECT_TIMEOUT_MS - 100;
+      return { mcpServers: [{ name: "alpha", status: connected ? "connected" : "connecting" }] };
+    };
+    const { session, events, failures } = directSession({ mcpExtension: fakeExtension("wait-b", ["alpha"]) });
+
+    const opening = session.open("open-1", "skip");
+    const done = completion(opening);
+    await settleRealIo();
+    await vi.advanceTimersByTimeAsync(MCP_CONNECT_TIMEOUT_MS);
+    expect(done.done).toBe(false);
+    expect(events.some((event) => event.type === "session.ready")).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(2_000);
+    await opening;
+
+    expect(done.done).toBe(true);
+    expect(events.some((event) => event.type === "session.ready")).toBe(true);
+    expect(notices(events)).toEqual([]);
+    expect(failures).toEqual([]);
+  });
+
+  it("C: open times out with exactly one notice, still publishes ready, and never throws", async () => {
+    vi.useFakeTimers();
+    harnessState.surface = () => ({
+      mcpServers: [
+        { name: "alpha", status: "connecting" },
+        { name: "beta", status: "idle" },
+      ],
+    });
+    const { session, events, failures } = directSession({
+      mcpExtension: fakeExtension("wait-c", ["alpha", "beta"]),
+    });
+
+    const opening = session.open("open-1", "skip");
+    await settleRealIo();
+    await vi.advanceTimersByTimeAsync(MCP_CONNECT_TIMEOUT_MS + 2_000);
+    await opening;
+
+    const list = notices(events);
+    expect(list).toHaveLength(1);
+    expect(list[0]).toMatchObject({ id: "mcp-connect-timeout", severity: "warning" });
+    expect(list[0]?.title).toContain("alpha");
+    expect(list[0]?.title).toContain("beta");
+    expect(events.some((event) => event.type === "session.ready")).toBe(true);
+    expect(failures).toEqual([]);
+    expect(harnessState.surfaceCalls[0]).toBe(1 + MCP_CONNECT_TIMEOUT_MS / 250);
+  });
+
+  /** A resumed child whose MCP extension file still exists needs no rewrite. */
+  async function resumableSession(sessionId: string, surface: (processIndex: number) => unknown) {
+    const mapping = mapMcpServers(
+      { probe: { type: "stdio", command: "node", args: ["-e", "0"] } },
+      { OMO_CODING_AGENT_DIR: agentDir },
+    );
+    const extension = await createMcpExtensionFile(mapping, { sessionId });
+    harnessState.surface = (processIndex) => surface(processIndex);
+    const created = directSession({ paseoSessionId: sessionId, mcpExtension: extension, mcpSecrets: mapping.secrets });
+    const opening = created.session.open("open-1", "skip");
+    await settleRealIo();
+    await vi.advanceTimersByTimeAsync(2_000);
+    await opening;
+    await created.session.suspend();
+    return created;
+  }
+
+  it("D: resume waits for the resumed child's connected read before returning", async () => {
+    vi.useFakeTimers();
+    const { session, events, failures } = await resumableSession("wait-resume-d", () => allConnected(["probe"]));
+
+    const resuming = session.resume();
+    const done = completion(resuming);
+    await vi.advanceTimersByTimeAsync(2_000);
+    await resuming;
+
+    expect(done.done).toBe(true);
+    expect(harnessState.surfaceCalls[1]).toBe(1);
+    expect(notices(events)).toEqual([]);
+    expect(failures).toEqual([]);
+  });
+
+  it("E: resume waits out a late connection without a notice", async () => {
+    vi.useFakeTimers();
+    let firstPoll: number | undefined;
+    const { session, events, failures } = await resumableSession("wait-resume-e", (processIndex) => {
+      if (processIndex === 0) return allConnected(["probe"]);
+      firstPoll ??= Date.now();
+      const connected = Date.now() - firstPoll >= MCP_CONNECT_TIMEOUT_MS - 100;
+      return { mcpServers: [{ name: "probe", status: connected ? "connected" : "connecting" }] };
+    });
+
+    const resuming = session.resume();
+    const done = completion(resuming);
+    await vi.advanceTimersByTimeAsync(MCP_CONNECT_TIMEOUT_MS);
+    expect(done.done).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(2_000);
+    await resuming;
+
+    expect(done.done).toBe(true);
+    expect(notices(events)).toEqual([]);
+    expect(failures).toEqual([]);
+  });
+
+  it("F: resume times out with one notice and still returns", async () => {
+    vi.useFakeTimers();
+    const { session, events, failures } = await resumableSession("wait-resume-f", (processIndex) =>
+      processIndex === 0 ? allConnected(["probe"]) : { mcpServers: [{ name: "probe", status: "connecting" }] },
+    );
+
+    const resuming = session.resume();
+    const done = completion(resuming);
+    await vi.advanceTimersByTimeAsync(MCP_CONNECT_TIMEOUT_MS + 2_000);
+    await resuming;
+
+    expect(done.done).toBe(true);
+    const list = notices(events);
+    expect(list).toHaveLength(1);
+    expect(list[0]).toMatchObject({ id: "mcp-connect-timeout", severity: "warning" });
+    expect(list[0]?.title).toContain("probe");
+    expect(failures).toEqual([]);
+  });
+
+  it("G: a terminal server ends the wait at once and is the only one named", async () => {
+    vi.useFakeTimers();
+    harnessState.surface = () => ({
+      mcpServers: [
+        { name: "dead", status: "degraded" },
+        { name: "alive", status: "connected" },
+      ],
+    });
+    const { session, events, failures, proc } = directSession({
+      mcpExtension: fakeExtension("wait-g", ["dead", "alive"]),
+    });
+
+    const opening = session.open("open-1", "skip");
+    const done = completion(opening);
+    await settleRealIo();
+    await vi.advanceTimersByTimeAsync(2_000);
+    await opening;
+
+    expect(done.done).toBe(true);
+    expect(harnessState.surfaceCalls[0]).toBe(1);
+    const list = notices(events);
+    expect(list).toHaveLength(1);
+    expect(list[0]).toMatchObject({ id: "mcp-connect-incomplete", severity: "warning" });
+    expect(list[0]?.title).toContain("dead");
+    expect(list[0]?.title).not.toContain("alive");
+    expect(events.some((event) => event.type === "session.ready")).toBe(true);
+    expect(proc.stopped).toBe(false);
+    expect(failures).toEqual([]);
+  });
+
+  it("H: a stuck server delays only its own session", async () => {
+    vi.useFakeTimers();
+    harnessState.surface = (processIndex) =>
+      processIndex === 0
+        ? { mcpServers: [{ name: "slow", status: "connecting" }] }
+        : allConnected(["fast"]);
+    const slow = directSession({ paseoSessionId: "iso-slow", mcpExtension: fakeExtension("wait-h-slow", ["slow"]) });
+    const fast = directSession({ paseoSessionId: "iso-fast", mcpExtension: fakeExtension("wait-h-fast", ["fast"]) });
+
+    const slowOpening = slow.session.open("open-slow", "skip");
+    const fastOpening = fast.session.open("open-fast", "skip");
+    const slowDone = completion(slowOpening);
+    const fastDone = completion(fastOpening);
+    await settleRealIo();
+    await vi.advanceTimersByTimeAsync(2_000);
+
+    expect(fastDone.done).toBe(true);
+    expect(slowDone.done).toBe(false);
+    expect(fast.events.some((event) => event.type === "session.ready")).toBe(true);
+    expect(slow.events.some((event) => event.type === "session.ready")).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(MCP_CONNECT_TIMEOUT_MS + 2_000);
+    await slowOpening;
+    await fastOpening;
+
+    expect(slowDone.done).toBe(true);
+    expect(notices(fast.events)).toEqual([]);
+    const slowNotices = notices(slow.events);
+    expect(slowNotices).toHaveLength(1);
+    expect(slowNotices[0]?.title).toContain("slow");
+    expect(harnessState.surfaceCalls[0]).toBe(1 + MCP_CONNECT_TIMEOUT_MS / 250);
+    expect(harnessState.surfaceCalls[1]).toBe(1);
+  });
+
+  it("reads no surfaces at all when no MCP extension is configured", async () => {
+    const { session, events, failures } = directSession();
+
+    await session.open("open-1", "skip");
+
+    expect(harnessState.surfaceCalls[0]).toBe(0);
+    expect(events.some((event) => event.type === "session.ready")).toBe(true);
+    expect(failures).toEqual([]);
   });
 });
 
