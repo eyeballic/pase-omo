@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type {
@@ -396,28 +397,168 @@ export interface OmoSessionOptions {
 }
 
 /**
- * The workers extension that gives every OmO session the `paseo_workers` tool.
+ * `import.meta.url` when the bundle kept it.
  *
- * OmO loads a TypeScript extension itself, so the source in this package is the
- * path a session normally gets. It resolves through the installed module rather
- * than a build output, which is what keeps a linked checkout and a published
- * plugin pointing at the same file.
+ * Paseo compiles a plugin's server bundle to CJS and evaluates it, where
+ * `import.meta` is an empty object: the module has no URL of its own and every
+ * path relative to it has to come from elsewhere.
  */
-export function workersExtensionPath(): string | undefined {
+function moduleUrl(): string | undefined {
+  const url: unknown = import.meta.url;
+  return typeof url === "string" && url ? url : undefined;
+}
+
+function extensionFromModuleUrl(metaUrl: string | undefined, relative: string): string | undefined {
+  if (typeof metaUrl !== "string" || !metaUrl) return undefined;
   try {
-    return fileURLToPath(new URL("../../extension/omo-tools.ts", import.meta.url));
+    return fileURLToPath(new URL(relative, metaUrl));
   } catch {
     return undefined;
   }
 }
 
+/**
+ * The workers extension that gives every OmO session the `paseo_workers` tool.
+ *
+ * OmO loads a TypeScript extension itself, so the source in this package is the
+ * path a session normally gets. It resolves through the installed module rather
+ * than a build output, which is what keeps a linked checkout and a published
+ * plugin pointing at the same file. Undefined in the CJS daemon bundle, where
+ * `resolveWorkersExtension` falls back to the installed config.
+ */
+export function workersExtensionPath(): string | undefined {
+  return extensionFromModuleUrl(moduleUrl(), "../../extension/omo-tools.ts");
+}
+
 /** Self-contained ESM build of the workers extension, used only as a fallback. */
 export function workersBundlePath(): string | undefined {
+  return extensionFromModuleUrl(moduleUrl(), "../../.qa/thin-provider/omo-tools.mjs");
+}
+
+/** The bundle that sits beside a resolved `extension/omo-tools.ts`. */
+function bundleBesideTsPath(tsPath: string): string {
+  return join(dirname(dirname(tsPath)), ".qa", "thin-provider", "omo-tools.mjs");
+}
+
+/**
+ * Paseo homes to look for the installed plugin in, most specific first.
+ *
+ * `PASEO_HOME` is the daemon's own home when it sets one. It normally sets
+ * neither, so the variant flag is the discriminator: only the MCP-style variant
+ * runs with `PASEO_OMO_MCP_PROVIDER=on`, and that flag is set on the dev daemon
+ * for E2E work (home `~/.paseo-dev`) and never on production (`~/.paseo`).
+ * Trying the dev home first under the flag keeps a probe from answering for
+ * production while a dev daemon is what is running.
+ */
+export function workersHomeCandidates(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  home: string = homedir(),
+): string[] {
+  const homes: string[] = [];
+  const add = (value: string | undefined): void => {
+    if (value && !homes.includes(value)) homes.push(value);
+  };
+  add(env.PASEO_HOME);
+  if (env.PASEO_OMO_MCP_PROVIDER === "on") add(join(home, ".paseo-dev"));
+  add(join(home, ".paseo"));
+  add(join(home, ".paseo-dev"));
+  return homes;
+}
+
+/**
+ * The `omo` plugin checkout a Paseo home installed, if it is this plugin.
+ *
+ * `config.json` is the only record that survives the CJS bundle having no
+ * module URL. The manifest check keeps a different plugin that happens to be
+ * installed as `omo` from being loaded as this extension.
+ */
+function installedOmoPath(home: string): string | undefined {
+  let config: unknown;
   try {
-    return fileURLToPath(new URL("../../.qa/thin-provider/omo-tools.mjs", import.meta.url));
+    config = JSON.parse(readFileSync(join(home, "config.json"), "utf8"));
   } catch {
     return undefined;
   }
+  if (typeof config !== "object" || config === null) return undefined;
+  const plugins = (config as Json).plugins;
+  if (typeof plugins !== "object" || plugins === null) return undefined;
+  const omo = (plugins as Json).omo;
+  if (typeof omo !== "object" || omo === null) return undefined;
+  const record = omo as Json;
+  const installation =
+    typeof record.installation === "object" && record.installation !== null ? (record.installation as Json) : undefined;
+  const identity =
+    installation && typeof installation.identity === "object" && installation.identity !== null
+      ? (installation.identity as Json)
+      : undefined;
+  const path = typeof record.path === "string" ? record.path : undefined;
+  const identityPath = typeof identity?.path === "string" ? identity.path : undefined;
+  const checkout = path ?? identityPath;
+  if (!checkout) return undefined;
+  try {
+    const manifest = JSON.parse(readFileSync(join(checkout, "paseo-plugin.json"), "utf8")) as { id?: unknown };
+    if (manifest.id !== "omo") return undefined;
+  } catch {
+    return undefined;
+  }
+  return checkout;
+}
+
+/**
+ * Resolve the workers extension from installed Paseo homes, without a module URL.
+ *
+ * Each home's `config.json` names the checkout the daemon runs, so the extension
+ * is always the one that belongs to the code the daemon loaded. The TypeScript
+ * source is preferred because OmO can load it directly; a checkout whose source
+ * is gone still answers with its prebuilt bundle.
+ */
+export function resolveWorkersExtensionFromHomes(
+  homes: readonly string[],
+  deps: { exists?(path: string): boolean } = {},
+): string | undefined {
+  const exists = deps.exists ?? existsSync;
+  for (const home of homes) {
+    const checkout = installedOmoPath(home);
+    if (checkout === undefined) continue;
+    const tsPath = join(checkout, "extension", "omo-tools.ts");
+    if (exists(tsPath)) return tsPath;
+    const bundlePath = join(checkout, ".qa", "thin-provider", "omo-tools.mjs");
+    if (exists(bundlePath)) return bundlePath;
+  }
+  return undefined;
+}
+
+export interface WorkersExtensionPaths {
+  tsPath?: string;
+  bundlePath?: string;
+}
+
+export interface WorkersResolveOptions {
+  env?: Readonly<Record<string, string | undefined>>;
+  home?: string;
+  /** Overrides the module URL; `null` models the CJS bundle's empty `import.meta`. */
+  metaUrl?: string | null;
+  exists?(path: string): boolean;
+}
+
+/**
+ * Both workers extension files a spawn may use, resolved the CJS-safe way.
+ *
+ * The module URL wins when the bundle kept it, because it names this exact
+ * package. The installed-home lookup is what makes the daemon path work: there
+ * `import.meta` is `{}`, and only `config.json` says which checkout is running.
+ */
+export function resolveWorkersExtension(options: WorkersResolveOptions = {}): WorkersExtensionPaths {
+  const metaUrl = options.metaUrl === undefined ? moduleUrl() : (options.metaUrl ?? undefined);
+  const moduleTs = extensionFromModuleUrl(metaUrl, "../../extension/omo-tools.ts");
+  const tsPath =
+    moduleTs ?? resolveWorkersExtensionFromHomes(workersHomeCandidates(options.env, options.home), options);
+  const moduleBundle = extensionFromModuleUrl(metaUrl, "../../.qa/thin-provider/omo-tools.mjs");
+  const bundlePath = moduleBundle ?? (tsPath === undefined ? undefined : bundleBesideTsPath(tsPath));
+  return {
+    ...(tsPath === undefined ? {} : { tsPath }),
+    ...(bundlePath === undefined ? {} : { bundlePath }),
+  };
 }
 
 export interface WorkersExtensionChoice {
@@ -568,6 +709,8 @@ export class OmoSession {
   private turnLastDeltaAt: number | undefined;
   private turnTiming: TurnTiming | undefined;
   private turnOutputTokens: number | undefined;
+  /** The last assistant message's usage, which is where a real turn carries it. */
+  private turnUsage: ProviderUsage | undefined;
 
   constructor(options: OmoSessionOptions) {
     this.options = options;
@@ -619,7 +762,7 @@ export class OmoSession {
    */
   private noteWorkersLoadFailure(stderr: string): void {
     if (this.workersLoadFailed) return;
-    const tsPath = workersExtensionPath();
+    const tsPath = resolveWorkersExtension().tsPath;
     if (tsPath === undefined) return;
     if (!stderr.includes("Failed to load extension") || !stderr.includes(tsPath)) return;
     this.workersLoadFailed = true;
@@ -692,11 +835,10 @@ export class OmoSession {
     if (this.mcpExtension) args.push("--extension", this.mcpExtension.file);
     // `paseo_workers` is how an agent drives Paseo's worker surface, so every
     // OmO session loads it whether or not MCP servers were configured.
-    const tsPath = workersExtensionPath();
-    const bundlePath = workersBundlePath();
+    const resolved = resolveWorkersExtension();
     const workers = selectWorkersExtension({
-      ...(tsPath === undefined ? {} : { tsPath }),
-      ...(bundlePath === undefined ? {} : { bundlePath }),
+      ...(resolved.tsPath === undefined ? {} : { tsPath: resolved.tsPath }),
+      ...(resolved.bundlePath === undefined ? {} : { bundlePath: resolved.bundlePath }),
       tsLoadFailed: this.workersLoadFailed,
       bunAvailable: bunAvailable(),
     });
@@ -1312,6 +1454,7 @@ export class OmoSession {
     this.turnLastDeltaAt = undefined;
     this.turnTiming = undefined;
     this.turnOutputTokens = undefined;
+    this.turnUsage = undefined;
   }
 
   private resetTurnTracking(): void {
@@ -1320,6 +1463,7 @@ export class OmoSession {
     this.turnLastDeltaAt = undefined;
     this.turnTiming = undefined;
     this.turnOutputTokens = undefined;
+    this.turnUsage = undefined;
   }
 
   /**
@@ -1730,6 +1874,9 @@ export class OmoSession {
       return;
     }
     const metrics = this.currentTurnMetrics();
+    // A real turn ends with `agent_end` carrying no `messages`: OmO reports the
+    // turn's usage on each assistant `message_end`, so the last one stands in.
+    const usage = usageOf(event) ?? this.turnUsage;
     this.resetTurnTracking();
     this.emit({
       type: "session.turn",
@@ -1738,7 +1885,6 @@ export class OmoSession {
       state: "completed",
       ...(metrics.length > 0 ? { metrics } : {}),
     });
-    const usage = usageOf(event);
     if (usage) this.emit({ type: "session.usage", sessionId: this.sessionId, turnId, usage });
     // The turn's own usage says nothing about how full the window is now; OmO
     // only answers that from its stats, so read it for this turn's footer.
@@ -1917,6 +2063,8 @@ export class OmoSession {
     if (roleOf(raw) !== "assistant") return;
     const message = raw as Json;
     this.captureTurnTiming(message);
+    const usage = usageFromValue(message.usage);
+    if (usage) this.turnUsage = usage;
     const content = message.content;
     if (Array.isArray(content)) {
       let published = false;
@@ -2196,26 +2344,37 @@ export function usageOf(event: OmoEvent | undefined): ProviderUsage | undefined 
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index];
     if (typeof message !== "object" || message === null) continue;
-    const usage = (message as Json).usage;
-    if (typeof usage !== "object" || usage === null) continue;
-    const value = usage as Json;
-    const input = typeof value.input === "number" ? value.input : undefined;
-    const output = typeof value.output === "number" ? value.output : undefined;
-    const cached = typeof value.cacheRead === "number" ? value.cacheRead : undefined;
-    // OmO nests the price under `cost`; anything but a number stays unpublished
-    // so Paseo never renders a string as a cost.
-    const cost = value.cost;
-    const total = typeof cost === "object" && cost !== null ? (cost as Json).total : undefined;
-    const totalCostUsd = typeof total === "number" ? total : undefined;
-    if (input === undefined && output === undefined && cached === undefined && totalCostUsd === undefined) continue;
-    return {
-      ...(input !== undefined ? { inputTokens: input } : {}),
-      ...(output !== undefined ? { outputTokens: output } : {}),
-      ...(cached !== undefined ? { cachedInputTokens: cached } : {}),
-      ...(totalCostUsd !== undefined ? { totalCostUsd } : {}),
-    };
+    const usage = usageFromValue((message as Json).usage);
+    if (usage) return usage;
   }
   return undefined;
+}
+
+/**
+ * A Paseo usage read from one OmO `usage` object.
+ *
+ * OmO carries this on every assistant message (`message_end.message.usage`) and
+ * inside `agent_end.messages`; `cost` nests the price, and anything that is not
+ * a number stays unpublished so Paseo never renders a string as a cost.
+ */
+export function usageFromValue(value: unknown): ProviderUsage | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const record = value as Json;
+  const input = typeof record.input === "number" ? record.input : undefined;
+  const output = typeof record.output === "number" ? record.output : undefined;
+  const cached = typeof record.cacheRead === "number" ? record.cacheRead : undefined;
+  const cost = record.cost;
+  const total = typeof cost === "object" && cost !== null ? (cost as Json).total : undefined;
+  const totalCostUsd = typeof total === "number" ? total : undefined;
+  if (input === undefined && output === undefined && cached === undefined && totalCostUsd === undefined) {
+    return undefined;
+  }
+  return {
+    ...(input !== undefined ? { inputTokens: input } : {}),
+    ...(output !== undefined ? { outputTokens: output } : {}),
+    ...(cached !== undefined ? { cachedInputTokens: cached } : {}),
+    ...(totalCostUsd !== undefined ? { totalCostUsd } : {}),
+  };
 }
 
 export function describe(error: unknown): string {

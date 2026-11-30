@@ -34,6 +34,12 @@ function turnHarness(stats: unknown) {
     closed: false,
     state: {},
     activeTurnId: "turn-1",
+    turnSeq: 0,
+    messageSeq: 0,
+    textBuffers: new Map<string, string>(),
+    flushTimers: new Map<string, ReturnType<typeof setTimeout>>(),
+    toolCalls: new Map<string, { name: string; args: unknown }>(),
+    pendingUserEchoes: [],
     pendingTodoItems: undefined,
     lastTodoSignature: undefined,
     proc: { call, stop: vi.fn() },
@@ -107,6 +113,89 @@ test("message_end usage maps input, output, cacheRead and cost.total as numbers"
     totalCostUsd: 0.0123,
   });
   expect(typeof usage?.totalCostUsd).toBe("number");
+});
+
+test("an assistant message_end usage rides the agent_end that carries no messages", async () => {
+  const { session, events } = turnHarness({ contextUsage: null });
+
+  session["handleEvent"]({
+    type: "message_end",
+    message: {
+      role: "assistant",
+      usage: { input: 21725, output: 82, cacheRead: 2560, cost: { total: 0.00331563 } },
+    },
+  });
+  session["handleEvent"]({ type: "agent_end" });
+
+  await vi.waitFor(() => expect(usageEvents(events)).toHaveLength(1));
+  const [usage] = usageEvents(events);
+  expect(usage).toMatchObject<Partial<UsageEvent>>({
+    sessionId: "agent-1",
+    turnId: "turn-1",
+    usage: {
+      inputTokens: 21725,
+      outputTokens: 82,
+      cachedInputTokens: 2560,
+      totalCostUsd: 0.00331563,
+    },
+  });
+  for (const value of Object.values(usage?.usage ?? {})) expect(typeof value).toBe("number");
+});
+
+test("agent_end messages still win over the message_end capture", async () => {
+  const { session, events } = turnHarness({ contextUsage: null });
+
+  session["handleEvent"]({ type: "message_end", message: { role: "assistant", usage: { input: 1, output: 1 } } });
+  session["handleEvent"]({
+    type: "agent_end",
+    messages: [{ role: "assistant", usage: { input: 9, output: 8, cacheRead: 7, cost: { total: 0.5 } } }],
+  });
+
+  await vi.waitFor(() => expect(usageEvents(events)).toHaveLength(1));
+  expect(usageEvents(events)[0]?.usage).toEqual<ProviderUsage>({
+    inputTokens: 9,
+    outputTokens: 8,
+    cachedInputTokens: 7,
+    totalCostUsd: 0.5,
+  });
+});
+
+test("a turn with no usage publishes no session.usage", async () => {
+  const { session, events } = turnHarness({ contextUsage: null });
+
+  session["handleEvent"]({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "hi" }] } });
+  session["handleEvent"]({ type: "agent_end" });
+
+  await vi.waitFor(() =>
+    expect(events.some((event) => event.type === "session.turn" && event.state === "completed")).toBe(true),
+  );
+  expect(usageEvents(events)).toHaveLength(0);
+});
+
+test("a new turn does not inherit the previous turn's usage", async () => {
+  const { session, events } = turnHarness({ contextUsage: null });
+
+  session["handleEvent"]({ type: "message_end", message: { role: "assistant", usage: { input: 1, output: 2 } } });
+  session["handleEvent"]({ type: "agent_end" });
+  await vi.waitFor(() => expect(usageEvents(events)).toHaveLength(1));
+
+  session["handleEvent"]({ type: "agent_start" });
+  session["handleEvent"]({ type: "agent_end" });
+  await vi.waitFor(() =>
+    expect(events.filter((event) => event.type === "session.turn" && event.state === "completed")).toHaveLength(2),
+  );
+
+  expect(usageEvents(events)).toHaveLength(1);
+});
+
+test("a null contextUsage still publishes no context fields alongside the turn usage", async () => {
+  const { session, events } = turnHarness({ contextUsage: null });
+
+  session["handleEvent"]({ type: "message_end", message: { role: "assistant", usage: { output: 5 } } });
+  session["handleEvent"]({ type: "agent_end" });
+
+  await vi.waitFor(() => expect(usageEvents(events)).toHaveLength(1));
+  expect(usageEvents(events)[0]?.usage).not.toHaveProperty("contextWindowUsedTokens");
 });
 
 test("contextUsage from get_session_stats rides the completed turn", async () => {
