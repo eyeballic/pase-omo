@@ -390,6 +390,9 @@ function createOmoConnection(capabilities: readonly string[], features: OmoProvi
         const session = requireSession(input.sessionId);
         if (input.prompt.input.type === "command") {
           const args = input.prompt.input.arguments.trim();
+          // `compact` and `autocompact` are RPC calls, not prompt text; every
+          // other command keeps the slash/dollar prompt mapping.
+          if (await session.runCommand(input.prompt.input.name, args, input.prompt.clientMessageId)) return;
           const text = session.commandText(input.prompt.input.name, args);
           session.prompt(input.prompt.clientMessageId, text, [], input.prompt.delivery === "steer");
           return;

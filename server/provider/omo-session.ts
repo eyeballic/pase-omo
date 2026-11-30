@@ -94,6 +94,8 @@ export interface OmoStateRecord {
   model?: { id: string; provider: string; name?: string; contextWindow?: number };
   thinkingLevel?: string;
   fastMode?: boolean;
+  /** Effective value for this session; `set_auto_compaction` changes it only here. */
+  autoCompactionEnabled?: boolean;
   sessionFile?: string;
   sessionId?: string;
   sessionName?: string;
@@ -525,6 +527,12 @@ export class OmoSession {
 
   private turnSeq = 0;
   private messageSeq = 0;
+  /** How many `/compact`/`/autocompact` invocations this session has run. */
+  private commandSeq = 0;
+  /** How many compactions have started, so each pair of rows has its own id. */
+  private compactionSeq = 0;
+  /** Id of the compaction row still waiting for its `compaction_end`. */
+  private compactionItemId: string | undefined;
   private activeTurnId: string | null = null;
   private readonly textBuffers = new Map<string, string>();
   private readonly flushTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -985,10 +993,84 @@ export class OmoSession {
     return promptCommand(this.commands, name, args);
   }
 
+  /**
+   * Run the commands OmO exposes as RPC rather than as prompt text.
+   *
+   * Returns true when this method answered the command, false when the caller
+   * should send it to OmO as an ordinary slash prompt. Neither command starts a
+   * turn: `/compact` is answered by the compaction rows OmO emits, and
+   * `/autocompact` by the config it reports. A failure becomes a timeline error
+   * row only - a command Paseo offered must never end the session or reject its
+   * caller.
+   */
+  async runCommand(name: string, args: string, clientMessageId: string): Promise<boolean> {
+    const command = name.trim().replace(/^[$/]/, "");
+    if (command !== "compact" && command !== "autocompact") return false;
+    this.commandSeq += 1;
+    const seq = this.commandSeq;
+    this.publishVisibleText("user", `user-command-${seq}`, args ? `/${command} ${args}` : `/${command}`, {
+      clientMessageId,
+    });
+    this.emit({ type: "session.prompt_result", sessionId: this.sessionId, clientMessageId, result: { type: "completed" } });
+    try {
+      if (command === "compact") await this.runCompact(args);
+      else await this.runAutocompact(args);
+    } catch (error) {
+      this.item({ type: "error", id: `error-${command}-${seq}`, message: describe(error) });
+    }
+    return true;
+  }
+
+  /** `/compact [instructions]`: OmO names the free text `customInstructions`. */
+  private async runCompact(args: string): Promise<void> {
+    await this.proc.call("compact", args ? { customInstructions: args } : {}, 240_000);
+    await this.refreshSessionState();
+    // The window is smaller now; a fresh figure is what the footer should show.
+    await this.refreshContextUsage();
+  }
+
+  /** `/autocompact on|off|toggle`: flips this session's effective value. */
+  private async runAutocompact(args: string): Promise<void> {
+    const choice = args.trim().toLowerCase() || "toggle";
+    if (choice !== "on" && choice !== "off" && choice !== "toggle") {
+      throw new Error(`/autocompact takes on, off or toggle; got "${args.trim()}"`);
+    }
+    let current = this.state.autoCompactionEnabled;
+    if (typeof current !== "boolean") {
+      const state = await this.proc.call<OmoStateRecord>("get_state", {}, 60_000);
+      this.state = state;
+      current = state.autoCompactionEnabled === true;
+    }
+    const enabled = choice === "toggle" ? !current : choice === "on";
+    await this.proc.call("set_auto_compaction", { enabled }, 60_000);
+    // `set_auto_compaction` acknowledges without the new value; get_state is the
+    // only report of what this session now runs with.
+    await this.refreshSessionState();
+  }
+
+  /** Re-read `get_state` and republish the config it answers for. */
+  private async refreshSessionState(): Promise<void> {
+    try {
+      this.state = await this.proc.call<OmoStateRecord>("get_state", {}, 60_000);
+    } catch (error) {
+      this.log(`get_state refresh failed: ${describe(error)}`);
+      return;
+    }
+    this.emit({ type: "session.config", sessionId: this.sessionId, config: this.configState() });
+  }
+
   configState(): ProviderConfigState {
     const settings: ProviderSetting[] = [
       { type: "toggle", id: "fastMode", label: "Priority tier", value: this.state.fastMode === true },
     ];
+    if (typeof this.state.autoCompactionEnabled === "boolean") {
+      settings.push({
+        type: "toggle",
+        id: "autoCompactionEnabled",
+        label: "Auto-compaction",
+        value: this.state.autoCompactionEnabled,
+      });
+    }
     const activeModel = this.state.model ? encodeModelId(this.state.model) : this.config.model;
     const known = this.models.some((model) => model.id === activeModel);
     const models =
@@ -1402,6 +1484,8 @@ export class OmoSession {
     if (changes.mode) this.config = { ...this.config, mode: changes.mode };
     const fast = changes.settings?.fastMode;
     if (typeof fast === "boolean") await this.proc.call("set_fast_mode", { enabled: fast }, 60_000);
+    const auto = changes.settings?.autoCompactionEnabled;
+    if (typeof auto === "boolean") await this.proc.call("set_auto_compaction", { enabled: auto }, 60_000);
     try {
       this.state = await this.proc.call<OmoStateRecord>("get_state", {}, 60_000);
     } catch (error) {
@@ -1599,6 +1683,21 @@ export class OmoSession {
       case "thinking_level_changed":
         this.handleConfigChanged(event);
         return;
+      case "compaction_start":
+        this.compactionSeq += 1;
+        this.compactionItemId = `compaction-${this.compactionSeq}`;
+        this.publishCompaction("loading", event);
+        return;
+      case "compaction_end":
+        // A manual compact can race an automatic one, so end always closes the
+        // row the last start opened; an end with no start still gets its row.
+        if (this.compactionItemId === undefined) {
+          this.compactionSeq += 1;
+          this.compactionItemId = `compaction-${this.compactionSeq}`;
+        }
+        this.publishCompaction("completed", event);
+        this.compactionItemId = undefined;
+        return;
       case "continuation_error":
         this.item({
           type: "error",
@@ -1676,6 +1775,22 @@ export class OmoSession {
         contextWindowUsedTokens: context.tokens,
         contextWindowMaxTokens: context.contextWindow,
       },
+    });
+  }
+
+  /** One compaction row: `loading` when it starts, `completed` when it ends. */
+  private publishCompaction(status: "loading" | "completed", event: OmoEvent): void {
+    const id = this.compactionItemId;
+    if (id === undefined) return;
+    const result = typeof event.result === "object" && event.result !== null ? (event.result as Json) : undefined;
+    const preTokens = typeof result?.tokensBefore === "number" ? result.tokensBefore : event.preTokens;
+    const reason = typeof event.reason === "string" ? event.reason : undefined;
+    this.item({
+      type: "compaction",
+      id,
+      status,
+      ...(reason !== undefined ? { trigger: reason === "manual" ? ("manual" as const) : ("auto" as const) } : {}),
+      ...(status === "completed" && typeof preTokens === "number" ? { preTokens } : {}),
     });
   }
 
