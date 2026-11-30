@@ -19,6 +19,7 @@ import { registerWorkerHandlers } from "./server/workers/workers.js";
 import { getSnapshotRpc, listProjectsRpc, listSessionsRpc } from "./shared/dag.js";
 import { locateDagRpc } from "./shared/navigate.js";
 import { activeRunsRpc, agentDagSnapshotRpc } from "./shared/row.js";
+import { OMO_MCP_PROVIDER_ID, OMO_MCP_PROVIDER_LABEL } from "./shared/ids.js";
 
 /**
  * Paseo 0.8.0 closes a provider connection while it is also tearing this
@@ -59,6 +60,19 @@ export default function contribute(server: PluginServerContext): PluginCleanup {
   // every RPC and hook below: those surfaces also serve Pi sessions, which the
   // host provider owns.
   if (process.env.PASEO_OMO_PROVIDER !== "off") server.registerProvider(createOmoProvider());
+
+  // The MCP-style variant is a separate provider built on the same factory. It
+  // is opt-in only: unset or any value other than "on" leaves it unregistered,
+  // so a daemon never gains a second `omo-mcp` provider by default.
+  if (process.env.PASEO_OMO_MCP_PROVIDER === "on") {
+    server.registerProvider(
+      createOmoProvider({
+        id: OMO_MCP_PROVIDER_ID,
+        label: OMO_MCP_PROVIDER_LABEL,
+        features: { mcpInjection: true },
+      }),
+    );
+  }
 
   server.handle(listSessionsRpc, listSessions);
   server.handle(getSnapshotRpc, getSnapshot);
