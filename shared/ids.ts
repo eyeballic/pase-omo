@@ -18,6 +18,14 @@ export const PROVIDER_ID = "omo";
 
 export const PROVIDER_LABEL = "OmO";
 
+/**
+ * Provider id for the MCP-style variant: OmO driven with its MCP server injected
+ * rather than through the RPC connection that `PROVIDER_ID` uses.
+ */
+export const OMO_MCP_PROVIDER_ID = "omo-mcp";
+
+export const OMO_MCP_PROVIDER_LABEL = "OmO (MCP)";
+
 /** Workspace tab that renders the OmO task/DAG graph. */
 export const DAG_PANEL_ID = "dag";
 

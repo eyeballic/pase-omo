@@ -113,34 +113,53 @@ async function probeCatalog(
   }
 }
 
-export function createOmoProvider(): ProviderRegistration {
+/** Knobs a provider variant can turn on without changing the shared factory. */
+export interface OmoProviderFeatures {
+  /** Reserve MCP injection for the `omo-mcp` variant; unused until that variant lands. */
+  mcpInjection?: boolean;
+}
+
+/** Overrides for one registered provider variant; every field defaults to `omo`. */
+export interface OmoProviderOptions {
+  id?: string;
+  label?: string;
+  description?: string;
+  capabilities?: readonly string[];
+  features?: OmoProviderFeatures;
+}
+
+export function createOmoProvider(options: OmoProviderOptions = {}): ProviderRegistration {
+  const id = options.id ?? PROVIDER_ID;
+  const capabilities = options.capabilities ?? CAPABILITIES;
+  const features = options.features ?? { mcpInjection: false };
   return {
-    id: PROVIDER_ID,
-    label: PROVIDER_LABEL,
-    description: "OmO (oh-my-openagent) running as a native Paseo agent",
+    id,
+    label: options.label ?? PROVIDER_LABEL,
+    description: options.description ?? "OmO (oh-my-openagent) running as a native Paseo agent",
     icon: "icon.svg",
     // The launch path alone is not a catalog identity: adding a model to OmO's
     // own config changes the answer the CLI gives without changing how the CLI
     // is invoked. Folding in the model config's fingerprint makes the key move
     // when the models do, which is what makes the daemon re-ask instead of
-    // reusing a catalog that no longer matches omo.json / models.json.
+    // reusing a catalog that no longer matches omo.json / models.json. The id
+    // prefix keeps `omo` and `omo-mcp` catalogs from sharing one cache entry.
     async getCatalogCacheKey() {
       try {
         const launch = resolveOmoLaunch();
         const fingerprint = await modelConfigFingerprint();
-        return `${launch.command}|${launch.base.join(" ")}|${fingerprint}`;
+        return `${id}|${launch.command}|${launch.base.join(" ")}|${fingerprint}`;
       } catch {
         return undefined;
       }
     },
     async connect(request) {
       if (!request.versions.includes(1)) throw new Error("Provider protocol version 1 is required");
-      return createOmoConnection(negotiateProviderCapabilities(request.capabilities, CAPABILITIES));
+      return createOmoConnection(negotiateProviderCapabilities(request.capabilities, capabilities), features);
     },
   };
 }
 
-function createOmoConnection(capabilities: readonly string[]): ProviderConnection {
+function createOmoConnection(capabilities: readonly string[], features: OmoProviderFeatures): ProviderConnection {
   const listeners = new Set<(event: ProviderEvent) => void>();
   const sessions = new Map<string, OmoSession>();
   /** The scope each live session was opened under, for its own configure calls. */
@@ -255,6 +274,7 @@ function createOmoConnection(capabilities: readonly string[]): ProviderConnectio
       launch,
       config,
       capabilities,
+      features,
       ...(sessionFile ? { sessionFile } : {}),
       emit,
       log,

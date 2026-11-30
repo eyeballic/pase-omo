@@ -9,6 +9,7 @@ import type {
   ProviderTimelineItem,
 } from "@getpaseo/plugin/server/provider";
 import type { ApprovalResponse, PendingApprovalRequest } from "../../shared/approval.js";
+import type { OmoProviderFeatures } from "./provider.js";
 import { omoSessionRegistry } from "./session-registry.js";
 import type { OmoLaunch } from "./omo-cli.js";
 import { type OmoEvent, OmoProcess } from "./omo-process.js";
@@ -298,6 +299,8 @@ export interface OmoSessionOptions {
   config: ProviderSessionConfig;
   /** Negotiated connection capabilities, echoed back on `session.opened`. */
   capabilities: readonly string[];
+  /** Provider-variant switches; no behavior reads this yet. */
+  features?: OmoProviderFeatures;
   sessionFile?: string;
   emit(event: ProviderEvent): void;
   log(message: string): void;
