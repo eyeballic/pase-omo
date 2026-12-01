@@ -86,6 +86,7 @@ export interface OmoModelRecord {
   id: string;
   name?: string;
   provider: string;
+  api?: string;
   reasoning?: boolean;
   contextWindow?: number;
   supportedThinkingLevels?: string[];
@@ -198,6 +199,25 @@ export function decodeModelId(value: string): { provider: string; modelId: strin
   const index = value.indexOf("/");
   if (index <= 0 || index === value.length - 1) return undefined;
   return { provider: value.slice(0, index), modelId: value.slice(index + 1) };
+}
+
+/** OmO API adapters whose models offer a service tier (`-fast` sibling). */
+export const SERVICE_TIER_APIS = new Set(["openai-responses", "openai-codex-responses"]);
+
+/**
+ * True when the active model can switch service tier: OmO offers the toggle only
+ * for an API that carries it and a `-fast` sibling under the same provider
+ * (its own `findFastModel` + `supportsServiceTier` check).
+ */
+export function serviceTierSupported(
+  records: readonly OmoModelRecord[],
+  activeModelId: string | undefined,
+): boolean {
+  if (!activeModelId) return false;
+  const record = records.find((candidate) => encodeModelId(candidate) === activeModelId);
+  if (!record || !record.api || !SERVICE_TIER_APIS.has(record.api)) return false;
+  const fastId = encodeModelId({ provider: record.provider, id: `${record.id}-fast` });
+  return records.some((candidate) => encodeModelId(candidate) === fastId);
 }
 
 export function toProviderModels(records: readonly OmoModelRecord[]): ProviderModel[] {
@@ -679,6 +699,7 @@ export class OmoSession {
   private readonly options: OmoSessionOptions;
   private config: ProviderSessionConfig;
   private models: ProviderModel[] = [];
+  private modelRecords: OmoModelRecord[] = [];
   private state: OmoStateRecord = {};
   private commands: OmoCommandRecord[] = [];
 
@@ -1129,6 +1150,7 @@ export class OmoSession {
         async () =>
           (await this.proc.call<{ models: OmoModelRecord[] }>("get_available_models", {}, 60_000)).models ?? [],
       );
+      this.modelRecords = models;
       this.models = toProviderModels(models);
     } catch (error) {
       this.log(`get_available_models failed: ${describe(error)}`);
@@ -1221,9 +1243,11 @@ export class OmoSession {
   }
 
   configState(): ProviderConfigState {
-    const settings: ProviderSetting[] = [
-      { type: "toggle", id: "fastMode", label: "Priority tier", value: this.state.fastMode === true },
-    ];
+    const activeModel = this.state.model ? encodeModelId(this.state.model) : this.config.model;
+    const settings: ProviderSetting[] = [];
+    if (serviceTierSupported(this.modelRecords, activeModel)) {
+      settings.push({ type: "toggle", id: "fastMode", label: "Priority tier", value: this.state.fastMode === true });
+    }
     if (typeof this.state.autoCompactionEnabled === "boolean") {
       settings.push({
         type: "toggle",
@@ -1232,7 +1256,6 @@ export class OmoSession {
         value: this.state.autoCompactionEnabled,
       });
     }
-    const activeModel = this.state.model ? encodeModelId(this.state.model) : this.config.model;
     const known = this.models.some((model) => model.id === activeModel);
     const models =
       activeModel && !known
@@ -1651,7 +1674,10 @@ export class OmoSession {
     if (changes.thinkingOption) await this.proc.call("set_thinking_level", { level: changes.thinkingOption }, 60_000);
     if (changes.mode) this.config = { ...this.config, mode: changes.mode };
     const fast = changes.settings?.fastMode;
-    if (typeof fast === "boolean") await this.proc.call("set_fast_mode", { enabled: fast }, 60_000);
+    const activeModel = changes.model ?? (this.state.model ? encodeModelId(this.state.model) : this.config.model);
+    if (typeof fast === "boolean" && serviceTierSupported(this.modelRecords, activeModel)) {
+      await this.proc.call("set_fast_mode", { enabled: fast }, 60_000);
+    }
     const auto = changes.settings?.autoCompactionEnabled;
     if (typeof auto === "boolean") await this.proc.call("set_auto_compaction", { enabled: auto }, 60_000);
     try {
