@@ -705,6 +705,8 @@ export class OmoSession {
 
   private turnSeq = 0;
   private messageSeq = 0;
+  /** True once this conversation carries any visible user or assistant message. */
+  private hasMessages = false;
   /** How many `/compact`/`/autocompact` invocations this session has run. */
   private commandSeq = 0;
   /** How many compactions have started, so each pair of rows has its own id. */
@@ -940,6 +942,7 @@ export class OmoSession {
     text: string,
     extra?: UserMessageIdentity,
   ): void {
+    this.hasMessages = true;
     for (const item of visibleTimelineItems(role, id, text, extra)) this.item(item);
   }
 
@@ -1303,6 +1306,7 @@ export class OmoSession {
       const message = raw as Json;
       const role = message.role;
       if (message.display === false) continue;
+      if (role === "user" || role === "assistant") this.hasMessages = true;
       const text = messageText(message.content);
       if (role === "user" && text) {
         const entryId = takeIdentity("user", text);
@@ -1407,9 +1411,14 @@ export class OmoSession {
 
     this.turnSeq += 1;
     const turnId = `turn-${this.turnSeq}`;
+    // The UI's hidden manual-continue submission is a lone dot with no images.
+    // OmO turns it into its own hidden `manual-continue` entry and starts a
+    // continuation run, so the prompt still goes out; only the user row it would
+    // otherwise draw is withheld, because the user typed nothing they meant to say.
+    const manualContinue = text.trim() === "." && images.length === 0 && this.hasMessages;
     this.activeTurnId = turnId;
     this.beginTurnTracking();
-    this.publishUserPrompt(`user-${this.turnSeq}`, clientMessageId, text);
+    if (!manualContinue) this.publishUserPrompt(`user-${this.turnSeq}`, clientMessageId, text);
     this.emit({ type: "session.prompt_result", sessionId: this.sessionId, clientMessageId, result: { type: "turn", turnId } });
     this.emit({ type: "session.turn", sessionId: this.sessionId, turnId, state: "started" });
     void this.proc
