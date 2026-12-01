@@ -725,6 +725,7 @@ export class OmoSession {
   private turnLastDeltaAt: number | undefined;
   private turnTiming: TurnTiming | undefined;
   private turnOutputTokens: number | undefined;
+  private turnCachedInputTokens: number | undefined;
   /** The last assistant message's usage, which is where a real turn carries it. */
   private turnUsage: ProviderUsage | undefined;
   /** The last published turn usage; Paseo keeps one usage slot, so a context reading must repeat it. */
@@ -1472,6 +1473,7 @@ export class OmoSession {
     this.turnLastDeltaAt = undefined;
     this.turnTiming = undefined;
     this.turnOutputTokens = undefined;
+    this.turnCachedInputTokens = undefined;
     this.turnUsage = undefined;
   }
 
@@ -1481,6 +1483,7 @@ export class OmoSession {
     this.turnLastDeltaAt = undefined;
     this.turnTiming = undefined;
     this.turnOutputTokens = undefined;
+    this.turnCachedInputTokens = undefined;
     this.turnUsage = undefined;
   }
 
@@ -1497,6 +1500,7 @@ export class OmoSession {
       ...(this.turnFirstDeltaAt !== undefined ? { firstDeltaAt: this.turnFirstDeltaAt } : {}),
       ...(this.turnLastDeltaAt !== undefined ? { lastDeltaAt: this.turnLastDeltaAt } : {}),
       ...(this.turnOutputTokens !== undefined ? { outputTokens: this.turnOutputTokens } : {}),
+      ...(this.turnCachedInputTokens !== undefined ? { cachedInputTokens: this.turnCachedInputTokens } : {}),
     });
   }
 
@@ -1523,6 +1527,8 @@ export class OmoSession {
     if (typeof usage === "object" && usage !== null) {
       const output = (usage as Json).output;
       if (typeof output === "number" && Number.isFinite(output)) this.turnOutputTokens = output;
+      const cacheRead = (usage as Json).cacheRead;
+      if (typeof cacheRead === "number" && Number.isFinite(cacheRead)) this.turnCachedInputTokens = cacheRead;
     }
   }
 

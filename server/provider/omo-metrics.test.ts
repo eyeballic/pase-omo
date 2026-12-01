@@ -1,7 +1,7 @@
 import { expect, test } from "vitest";
 import type { ProviderMetric } from "@getpaseo/plugin/server/provider";
 
-import { formatDuration, formatSpeed, turnMetrics } from "./omo-metrics.js";
+import { formatCached, formatDuration, formatSpeed, turnMetrics } from "./omo-metrics.js";
 
 const labels = (rows: ProviderMetric[]): string[] => rows.map((row) => row.label);
 
@@ -104,6 +104,42 @@ test("rows are ordered TTFT, Speed, Model time and omit what cannot be computed"
 
   expect(labels(timingOnly)).toEqual(["TTFT", "Model time"]);
   expect(timingOnly[1]).toEqual({ label: "Model time", value: "1.0s" });
+});
+
+test("cached input tokens render between Speed and Model time", () => {
+  const rows = turnMetrics({
+    timing: { requestedAt: 1000, firstTokenAt: 1500, lastTokenAt: 3000, generationMs: 1400 },
+    requestedAt: 1000,
+    outputTokens: 100,
+    cachedInputTokens: 24320,
+  });
+
+  expect(rows).toEqual<ProviderMetric[]>([
+    { label: "TTFT", value: "500ms" },
+    { label: "Speed", value: "71.4 tok/s" },
+    { label: "Cached", value: "24.3k" },
+    { label: "Model time", value: "1.4s" },
+  ]);
+});
+
+test("cached input tokens are omitted when zero, undefined or NaN", () => {
+  const base = {
+    timing: { requestedAt: 1000, firstTokenAt: 1500, lastTokenAt: 3000, generationMs: 1400 },
+    requestedAt: 1000,
+    outputTokens: 100,
+  };
+  expect(labels(turnMetrics({ ...base, cachedInputTokens: 0 }))).not.toContain("Cached");
+  expect(labels(turnMetrics(base))).not.toContain("Cached");
+  expect(labels(turnMetrics({ ...base, cachedInputTokens: Number.NaN }))).not.toContain("Cached");
+});
+
+test("formatCached renders raw below a thousand, then one decimal k and m", () => {
+  expect(formatCached(999)).toBe("999");
+  expect(formatCached(24320)).toBe("24.3k");
+  expect(formatCached(1_200_000)).toBe("1.2m");
+  expect(formatCached(0)).toBeUndefined();
+  expect(formatCached(Number.NaN)).toBeUndefined();
+  expect(formatCached(undefined)).toBeUndefined();
 });
 
 test("formatDuration renders whole milliseconds below a second and one decimal above", () => {

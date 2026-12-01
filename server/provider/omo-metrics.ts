@@ -23,6 +23,8 @@ export interface TurnMetricInput {
   lastDeltaAt?: number;
   /** `usage.output` of the last assistant message. */
   outputTokens?: number;
+  /** `usage.cacheRead` of the last assistant message. */
+  cachedInputTokens?: number;
 }
 
 /**
@@ -55,6 +57,9 @@ export function turnMetrics(input: TurnMetricInput): ProviderMetric[] {
   const speed = formatSpeed(input.outputTokens, modelTimeMs);
   if (speed !== undefined) metrics.push({ label: "Speed", value: speed });
 
+  const cached = formatCached(input.cachedInputTokens);
+  if (cached !== undefined) metrics.push({ label: "Cached", value: cached });
+
   const modelTime = formatDuration(modelTimeMs);
   if (modelTime !== undefined) metrics.push({ label: "Model time", value: modelTime });
   return metrics;
@@ -79,6 +84,14 @@ export function formatDuration(ms: number | undefined): string | undefined {
   if (ms >= 1000) return `${(ms / 1000).toFixed(1)}s`;
   const whole = Math.round(ms);
   return whole > 0 ? `${whole}ms` : undefined;
+}
+
+/** Cached input tokens: raw below a thousand, one decimal `k` then `m`. */
+export function formatCached(tokens: number | undefined): string | undefined {
+  if (tokens === undefined || !Number.isFinite(tokens) || tokens <= 0) return undefined;
+  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(1)}m`;
+  if (tokens >= 1000) return `${(tokens / 1000).toFixed(1)}k`;
+  return `${Math.round(tokens)}`;
 }
 
 /** Output tokens per second of decode, one decimal. */

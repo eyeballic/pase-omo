@@ -32,14 +32,14 @@ const completed = (events: ProviderEvent[]): TurnEvent | undefined =>
     (event): event is TurnEvent => event.type === "session.turn" && event.state === "completed",
   );
 
-test("a finished turn publishes TTFT, Speed and Model time on session.turn completed", () => {
+test("a finished turn publishes TTFT, Speed, Cached and Model time on session.turn completed", () => {
   const { session, events } = turnHarness();
 
   session["handleMessageEnd"]({
     role: "assistant",
     content: "done",
     timing: { requestedAt: 1000, firstTokenAt: 1200, lastTokenAt: 4200, endedAt: 4300, generationMs: 3000 },
-    usage: { output: 300 },
+    usage: { output: 300, cacheRead: 24320 },
   });
   session["completeTurn"]({ type: "agent_end", messages: [] });
 
@@ -47,10 +47,25 @@ test("a finished turn publishes TTFT, Speed and Model time on session.turn compl
   expect(turn?.metrics).toEqual<readonly ProviderMetric[]>([
     { label: "TTFT", value: "200ms" },
     { label: "Speed", value: "100.0 tok/s" },
+    { label: "Cached", value: "24.3k" },
     { label: "Model time", value: "3.0s" },
   ]);
   expect(events.some((event) => event.type === "session.metrics")).toBe(false);
   expect(session["turnTiming"]).toBeUndefined();
+});
+
+test("message_end usage.cacheRead reaches currentTurnMetrics", () => {
+  const { session } = turnHarness();
+
+  session["handleMessageEnd"]({
+    role: "assistant",
+    content: "done",
+    timing: { requestedAt: 1000, firstTokenAt: 1200, lastTokenAt: 4200, generationMs: 3000 },
+    usage: { input: 1200, output: 300, cacheRead: 24_320, cacheWrite: 0, cost: { total: 0.01 } },
+  });
+
+  const rows = session["currentTurnMetrics"]();
+  expect(rows).toContainEqual({ label: "Cached", value: "24.3k" });
 });
 
 test("a turn without any timing source publishes no metrics", () => {
