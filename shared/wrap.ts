@@ -298,3 +298,28 @@ export function wrapPluginItems(item: unknown): { items: WrapPluginItem[] } | un
   }
   return items.length === 0 ? undefined : { items };
 }
+
+/** True for the submitted row Paseo hands back for a prompt the user sent. */
+function isSubmissionEcho(item: unknown): boolean {
+  if (typeof item !== "object" || item === null) return false;
+  const id = (item as { clientMessageId?: unknown }).clientMessageId;
+  return typeof id === "string" && id.length > 0;
+}
+
+/**
+ * Wrap rows for a user item, minus the bar the provider already drew.
+ *
+ * A prompt the user sends reaches the timeline twice: the provider publishes the
+ * harness bars when the turn starts, and the submitted row arrives when OmO
+ * names the entry that stored it. That row carries the prompt's rewind identity,
+ * so it is a user_message with the raw prompt text even when the prompt was pure
+ * harness XML - and drawing it as a bar again is the second bar a pure harness
+ * message showed. It is dropped instead. A row the provider never split, such as
+ * the replay of a conversation recorded before this split existed, still gets
+ * its bars here.
+ */
+export function wrapUserMessageItems(item: unknown): { items: WrapPluginItem[] } | undefined {
+  if (!isSubmissionEcho(item)) return wrapPluginItems(item);
+  const { wraps, remaining } = splitHarnessWraps(sourceText(item));
+  return wraps.length > 0 && remaining.length === 0 ? { items: [] } : undefined;
+}

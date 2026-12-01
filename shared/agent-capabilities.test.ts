@@ -15,6 +15,18 @@ describe("supportsCapability", () => {
     expect(supportsCapability("omo-native", "todoCard")).toBe(false);
   });
 
+  it("grants the whole surface to omo-mcp", () => {
+    expect(supportsCapability("omo-mcp", "dag")).toBe(true);
+    expect(supportsCapability("omo-mcp", "todoCard")).toBe(true);
+    expect(supportsCapability("omo-mcp", "approvalsPanel")).toBe(true);
+  });
+
+  it("keeps omo-native without the card or the panel", () => {
+    expect(supportsCapability("omo-native", "dag")).toBe(true);
+    expect(supportsCapability("omo-native", "todoCard")).toBe(false);
+    expect(supportsCapability("omo-native", "approvalsPanel")).toBe(false);
+  });
+
   it("answers nothing for an id it does not list", () => {
     expect(supportsCapability("opencode", "approvalsPanel")).toBe(false);
     expect(supportsCapability(null, "approvalsPanel")).toBe(false);

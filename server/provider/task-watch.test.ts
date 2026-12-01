@@ -147,6 +147,34 @@ it("reads only the records this session spawned", async () => {
   expect(records.map((entry) => entry.task_id)).toEqual(["st_mine"]);
 });
 
+it("recovers a torn task record on the next pass without emitting a child", async () => {
+  const root = await mkdtemp(join(tmpdir(), "omo-task-watch-"));
+  roots.push(root);
+  const dir = join(root, ".omo", "senpi-task", "tasks");
+  await mkdir(dir, { recursive: true });
+  const path = join(dir, "st_torn.json");
+
+  // Pass 1: the record is half written, so it is skipped, not fatal.
+  await writeFile(path, '{"task_id":"st_torn","status":"run');
+  const torn = await readTaskRecords(root, "omo-session-1", agentEnv(root));
+  expect(torn).toEqual([]);
+  expect(torn.flatMap((entry) => taskChildEvents({ ...context, record: entry, previous: undefined }).events)).toEqual(
+    [],
+  );
+
+  // Pass 2: the writer finished; the same task is read once and opens a child.
+  await writeFile(
+    path,
+    JSON.stringify(record({ task_id: "st_torn", status: "running", parent_session_id: "omo-session-1" })),
+  );
+  const recovered = await readTaskRecords(root, "omo-session-1", agentEnv(root));
+  expect(recovered.map((entry) => entry.task_id)).toEqual(["st_torn"]);
+  const first = recovered[0];
+  if (first === undefined) throw new Error("expected the completed record to be read");
+  const { events } = taskChildEvents({ ...context, record: first, previous: undefined });
+  expect(events[0]).toMatchObject({ type: "session.opened", sessionId: "st_torn", parentSessionId: "paseo-session-1" });
+});
+
 it("treats a project with no task directory as having no children", async () => {
   const root = await mkdtemp(join(tmpdir(), "omo-task-watch-"));
   roots.push(root);

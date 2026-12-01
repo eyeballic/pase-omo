@@ -16,6 +16,9 @@ const CAPABILITIES: Readonly<Record<string, readonly AgentCapability[]>> = {
    * nothing produces a todo card for it yet, and it answers through the host's
    * native permission cards rather than OmO UI requests. */
   "omo-native": ["dag"],
+  /** The OmO MCP server: a live session run like the others, plus the todo card
+   * and the approvals panel fed by the MCP-side UI requests. */
+  "omo-mcp": ["dag", "todoCard", "approvalsPanel"],
 };
 
 export function supportsCapability(

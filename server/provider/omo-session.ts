@@ -1,16 +1,28 @@
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { delimiter, dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import type {
+  ProviderCommand,
   ProviderConfigState,
   ProviderEvent,
   ProviderModel,
+  ProviderMetric,
+  ProviderNotice,
   ProviderPermissionResponse,
   ProviderSessionConfig,
   ProviderSetting,
   ProviderThinkingOption,
   ProviderTimelineItem,
+  ProviderUsage,
 } from "@getpaseo/plugin/server/provider";
 import type { ApprovalResponse, PendingApprovalRequest } from "../../shared/approval.js";
+import type { OmoProviderFeatures } from "./provider.js";
 import { omoSessionRegistry } from "./session-registry.js";
 import type { OmoLaunch } from "./omo-cli.js";
+import { createMcpExtensionFile, type McpExtensionFile, mapMcpServers, redactMcpSecrets } from "./mcp-injection.js";
+import { type TurnTiming, turnMetrics } from "./omo-metrics.js";
 import { type OmoEvent, OmoProcess } from "./omo-process.js";
 import { todoItems, toolCallDetail, toolResultText } from "./tool-detail.js";
 import { finalTodoPublication, holdTodo, type TodoPublishItem } from "./todo-publish.js";
@@ -21,6 +33,12 @@ import { type UserMessageIdentity, visibleTimelineItems } from "./text-wrap.js";
 type Json = Record<string, unknown>;
 
 const STREAM_FLUSH_MS = 60;
+
+/** Longest `open()`/`resume()` waits for injected MCP servers to connect. */
+export const MCP_CONNECT_TIMEOUT_MS = 15_000;
+
+/** Spacing of `get_loaded_surfaces` reads while the connect window is open. */
+const MCP_CONNECT_POLL_MS = 250;
 
 /**
  * How long a suspend waits for the old child to exit before moving on. `stop()`
@@ -77,6 +95,8 @@ export interface OmoStateRecord {
   model?: { id: string; provider: string; name?: string; contextWindow?: number };
   thinkingLevel?: string;
   fastMode?: boolean;
+  /** Effective value for this session; `set_auto_compaction` changes it only here. */
+  autoCompactionEnabled?: boolean;
   sessionFile?: string;
   sessionId?: string;
   sessionName?: string;
@@ -87,6 +107,86 @@ export interface OmoCommandRecord {
   name: string;
   description?: string;
   syntax?: string;
+  source?: string;
+}
+
+/** Commands Paseo shows that OmO does not list in `get_commands`. */
+const BUILTIN_COMMANDS: readonly ProviderCommand[] = [
+  { name: "compact", description: "Compact the conversation", kind: "command" },
+  { name: "autocompact", description: "Toggle automatic compaction", kind: "command" },
+];
+
+/** A skill row is named `skill:<name>` and is invoked with `$<name>`. */
+function skillBaseName(record: OmoCommandRecord): string | undefined {
+  const isSkill = record.syntax === "dollar" || record.source === "skill" || record.name.startsWith("skill:");
+  return isSkill ? record.name.replace(/^skill:/, "") : undefined;
+}
+
+/** The Paseo command list for one OmO `get_commands` reply. */
+export function toProviderCommands(
+  records: readonly OmoCommandRecord[],
+  log?: (message: string) => void,
+): ProviderCommand[] {
+  const rows: ProviderCommand[] = [];
+  const published = new Set<string>();
+  const logged = new Set<string>();
+  for (const record of records) {
+    const base = skillBaseName(record);
+    const name = base ?? record.name;
+    if (!name) continue;
+    if (published.has(name)) {
+      if (!logged.has(name)) {
+        logged.add(name);
+        log?.(`command ${name} published once: duplicate ${record.name} ignored`);
+      }
+      continue;
+    }
+    published.add(name);
+    rows.push({
+      name,
+      description: record.description ?? `OmO ${name}`,
+      kind: base === undefined ? "command" : "skill",
+    });
+  }
+  for (const command of BUILTIN_COMMANDS) {
+    if (published.has(command.name)) continue;
+    published.add(command.name);
+    rows.push(command);
+  }
+  return rows;
+}
+
+/**
+ * The OmO prompt text a Paseo command invocation becomes.
+ *
+ * A skill is listed as `skill:<name>` by OmO and reached with `$<name>` or
+ * `/skill:<name>`. An explicit `skill:` (or OmO's own `$name`) therefore always
+ * asks for the skill, even where a slash command shares its base name. Any other
+ * name follows the kind `toProviderCommands` published, so the row the user sees
+ * is the row that runs: an ambiguous base name published as a command stays
+ * `/name`.
+ */
+export function promptCommand(records: readonly OmoCommandRecord[], name: string, args: string): string {
+  const trimmed = name.trim();
+  // `$name` is OmO's own skill syntax; a `skill:` prefix names one explicitly.
+  const dollar = trimmed.startsWith("$");
+  const prefixed = trimmed.replace(/^[$/]/, "");
+  const explicitSkill = dollar || prefixed.startsWith("skill:");
+  const base = prefixed.replace(/^skill:/, "");
+  const skill = explicitSkill || publishedKind(records, base) === "skill";
+  const marker = skill ? `$${base}` : `/${base}`;
+  const rest = args.trim();
+  return rest ? `${marker} ${rest}` : marker;
+}
+
+/** The kind the command list publishes for a base name: the first row wins. */
+function publishedKind(records: readonly OmoCommandRecord[], base: string): "command" | "skill" {
+  for (const record of records) {
+    const recordBase = skillBaseName(record);
+    if ((recordBase ?? record.name) !== base) continue;
+    return recordBase === undefined ? "command" : "skill";
+  }
+  return "command";
 }
 
 /** Paseo model ids are flat strings; OmO addresses a model by provider + id. */
@@ -298,10 +398,273 @@ export interface OmoSessionOptions {
   config: ProviderSessionConfig;
   /** Negotiated connection capabilities, echoed back on `session.opened`. */
   capabilities: readonly string[];
+  /** Provider-variant switches; the MCP extension only exists for one variant. */
+  features?: OmoProviderFeatures;
   sessionFile?: string;
+  /** This session's own MCP extension file, cleaned up when the session closes. */
+  mcpExtension?: McpExtensionFile;
+  /** Classified credentials that must never reach a published surface. */
+  mcpSecrets?: readonly string[];
+  /** Mapping outcomes published once, right after `session.opened`. */
+  notices?: readonly ProviderNotice[];
   emit(event: ProviderEvent): void;
   log(message: string): void;
   onRuntimeFailure(error: string): void;
+}
+
+/**
+ * `import.meta.url` when the bundle kept it.
+ *
+ * Paseo compiles a plugin's server bundle to CJS and evaluates it, where
+ * `import.meta` is an empty object: the module has no URL of its own and every
+ * path relative to it has to come from elsewhere.
+ */
+function moduleUrl(): string | undefined {
+  const url: unknown = import.meta.url;
+  return typeof url === "string" && url ? url : undefined;
+}
+
+function extensionFromModuleUrl(metaUrl: string | undefined, relative: string): string | undefined {
+  if (typeof metaUrl !== "string" || !metaUrl) return undefined;
+  try {
+    return fileURLToPath(new URL(relative, metaUrl));
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The workers extension that gives every OmO session the `paseo_workers` tool.
+ *
+ * OmO loads a TypeScript extension itself, so the source in this package is the
+ * path a session normally gets. It resolves through the installed module rather
+ * than a build output, which is what keeps a linked checkout and a published
+ * plugin pointing at the same file. Undefined in the CJS daemon bundle, where
+ * `resolveWorkersExtension` falls back to the installed config.
+ */
+export function workersExtensionPath(): string | undefined {
+  return extensionFromModuleUrl(moduleUrl(), "../../extension/omo-tools.ts");
+}
+
+/** Self-contained ESM build of the workers extension, used only as a fallback. */
+export function workersBundlePath(): string | undefined {
+  return extensionFromModuleUrl(moduleUrl(), "../../.qa/thin-provider/omo-tools.mjs");
+}
+
+/** The bundle that sits beside a resolved `extension/omo-tools.ts`. */
+function bundleBesideTsPath(tsPath: string): string {
+  return join(dirname(dirname(tsPath)), ".qa", "thin-provider", "omo-tools.mjs");
+}
+
+/**
+ * Paseo homes to look for the installed plugin in, most specific first.
+ *
+ * `PASEO_HOME` is the daemon's own home when it sets one. It normally sets
+ * neither, so the variant flag is the discriminator: only the MCP-style variant
+ * runs with `PASEO_OMO_MCP_PROVIDER=on`, and that flag is set on the dev daemon
+ * for E2E work (home `~/.paseo-dev`) and never on production (`~/.paseo`).
+ * Trying the dev home first under the flag keeps a probe from answering for
+ * production while a dev daemon is what is running.
+ */
+export function workersHomeCandidates(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  home: string = homedir(),
+): string[] {
+  const homes: string[] = [];
+  const add = (value: string | undefined): void => {
+    if (value && !homes.includes(value)) homes.push(value);
+  };
+  add(env.PASEO_HOME);
+  if (env.PASEO_OMO_MCP_PROVIDER === "on") add(join(home, ".paseo-dev"));
+  add(join(home, ".paseo"));
+  add(join(home, ".paseo-dev"));
+  return homes;
+}
+
+/**
+ * The `omo` plugin checkout a Paseo home installed, if it is this plugin.
+ *
+ * `config.json` is the only record that survives the CJS bundle having no
+ * module URL. The manifest check keeps a different plugin that happens to be
+ * installed as `omo` from being loaded as this extension.
+ */
+function installedOmoPath(home: string): string | undefined {
+  let config: unknown;
+  try {
+    config = JSON.parse(readFileSync(join(home, "config.json"), "utf8"));
+  } catch {
+    return undefined;
+  }
+  if (typeof config !== "object" || config === null) return undefined;
+  const plugins = (config as Json).plugins;
+  if (typeof plugins !== "object" || plugins === null) return undefined;
+  const omo = (plugins as Json).omo;
+  if (typeof omo !== "object" || omo === null) return undefined;
+  const record = omo as Json;
+  const installation =
+    typeof record.installation === "object" && record.installation !== null ? (record.installation as Json) : undefined;
+  const identity =
+    installation && typeof installation.identity === "object" && installation.identity !== null
+      ? (installation.identity as Json)
+      : undefined;
+  const path = typeof record.path === "string" ? record.path : undefined;
+  const identityPath = typeof identity?.path === "string" ? identity.path : undefined;
+  const checkout = path ?? identityPath;
+  if (!checkout) return undefined;
+  try {
+    const manifest = JSON.parse(readFileSync(join(checkout, "paseo-plugin.json"), "utf8")) as { id?: unknown };
+    if (manifest.id !== "omo") return undefined;
+  } catch {
+    return undefined;
+  }
+  return checkout;
+}
+
+/**
+ * Resolve the workers extension from installed Paseo homes, without a module URL.
+ *
+ * Each home's `config.json` names the checkout the daemon runs, so the extension
+ * is always the one that belongs to the code the daemon loaded. The TypeScript
+ * source is preferred because OmO can load it directly; a checkout whose source
+ * is gone still answers with its prebuilt bundle.
+ */
+export function resolveWorkersExtensionFromHomes(
+  homes: readonly string[],
+  deps: { exists?(path: string): boolean } = {},
+): string | undefined {
+  const exists = deps.exists ?? existsSync;
+  for (const home of homes) {
+    const checkout = installedOmoPath(home);
+    if (checkout === undefined) continue;
+    const tsPath = join(checkout, "extension", "omo-tools.ts");
+    if (exists(tsPath)) return tsPath;
+    const bundlePath = join(checkout, ".qa", "thin-provider", "omo-tools.mjs");
+    if (exists(bundlePath)) return bundlePath;
+  }
+  return undefined;
+}
+
+export interface WorkersExtensionPaths {
+  tsPath?: string;
+  bundlePath?: string;
+}
+
+export interface WorkersResolveOptions {
+  env?: Readonly<Record<string, string | undefined>>;
+  home?: string;
+  /** Overrides the module URL; `null` models the CJS bundle's empty `import.meta`. */
+  metaUrl?: string | null;
+  exists?(path: string): boolean;
+}
+
+/**
+ * Both workers extension files a spawn may use, resolved the CJS-safe way.
+ *
+ * The module URL wins when the bundle kept it, because it names this exact
+ * package. The installed-home lookup is what makes the daemon path work: there
+ * `import.meta` is `{}`, and only `config.json` says which checkout is running.
+ */
+export function resolveWorkersExtension(options: WorkersResolveOptions = {}): WorkersExtensionPaths {
+  const metaUrl = options.metaUrl === undefined ? moduleUrl() : (options.metaUrl ?? undefined);
+  const moduleTs = extensionFromModuleUrl(metaUrl, "../../extension/omo-tools.ts");
+  const tsPath =
+    moduleTs ?? resolveWorkersExtensionFromHomes(workersHomeCandidates(options.env, options.home), options);
+  const moduleBundle = extensionFromModuleUrl(metaUrl, "../../.qa/thin-provider/omo-tools.mjs");
+  const bundlePath = moduleBundle ?? (tsPath === undefined ? undefined : bundleBesideTsPath(tsPath));
+  return {
+    ...(tsPath === undefined ? {} : { tsPath }),
+    ...(bundlePath === undefined ? {} : { bundlePath }),
+  };
+}
+
+export interface WorkersExtensionChoice {
+  tsPath?: string;
+  bundlePath?: string;
+  /** True once a child reported that the TypeScript extension failed to load. */
+  tsLoadFailed?: boolean;
+  bunAvailable?: boolean;
+}
+
+export interface WorkersExtensionDeps {
+  exists?(path: string): boolean;
+  build?(input: { tsPath: string; bundlePath: string }): void;
+}
+
+function buildWorkersBundle(input: { tsPath: string; bundlePath: string }): void {
+  mkdirSync(dirname(input.bundlePath), { recursive: true });
+  execFileSync("bun", ["build", input.tsPath, "--target", "node", "--format", "esm", "--outfile", input.bundlePath], {
+    stdio: "ignore",
+  });
+}
+
+/**
+ * Which workers extension a spawn should receive.
+ *
+ * The source path is the normal answer. A recorded load failure is the only
+ * reason to build the bundle, and the bundle is usable afterwards even on a
+ * runtime where building is no longer possible. `tsPath` is the last resort so
+ * a session always gets the tool or a file OmO will complain about, never
+ * silence.
+ */
+export function selectWorkersExtension(
+  input: WorkersExtensionChoice,
+  deps: WorkersExtensionDeps = {},
+): string | undefined {
+  const exists = deps.exists ?? existsSync;
+  const { tsPath, bundlePath } = input;
+  if (tsPath !== undefined && input.tsLoadFailed !== true && exists(tsPath)) return tsPath;
+  if (tsPath !== undefined && input.tsLoadFailed === true && input.bunAvailable === true && bundlePath !== undefined) {
+    try {
+      (deps.build ?? buildWorkersBundle)({ tsPath, bundlePath });
+    } catch {
+      // A build that cannot run leaves the bundle check below to decide.
+    }
+    if (exists(bundlePath)) return bundlePath;
+  }
+  if (bundlePath !== undefined && exists(bundlePath)) return bundlePath;
+  return tsPath;
+}
+
+let bunOnPath: boolean | undefined;
+
+/** Whether this host can build the fallback bundle. Checked once per process. */
+function bunAvailable(): boolean {
+  if (bunOnPath === undefined) {
+    const name = process.platform === "win32" ? "bun.exe" : "bun";
+    bunOnPath = (process.env.PATH ?? "")
+      .split(delimiter)
+      .filter(Boolean)
+      .some((entry) => existsSync(join(entry, name)));
+  }
+  return bunOnPath;
+}
+
+const LOCK_STDERR = /This session is open in another process \(pid (\d+)/;
+
+/**
+ * A classified reason for an OmO child that exited, never its stderr body.
+ *
+ * Phase 0 C: the lock refusal is the only stderr text a user can act on, and it
+ * is rewritten to a fixed sentence. Everything else is reduced to the exit
+ * code, because the child's stderr can carry MCP credentials that arrived
+ * through its command line.
+ */
+export function runtimeFailureMessage(code: number | null, stderr: string): string {
+  const lock = LOCK_STDERR.exec(stderr);
+  if (lock) return `This session is open in another process (pid ${lock[1]}); close it there and reopen.`;
+  return `OmO exited with code ${code ?? "null"}`;
+}
+
+/** Rewrite every string inside a value, keeping the shape everything else has. */
+function redactStrings<T>(value: T, redact: (text: string) => string): T {
+  if (typeof value === "string") return redact(value) as T;
+  if (Array.isArray(value)) return value.map((entry) => redactStrings(entry, redact)) as T;
+  if (typeof value === "object" && value !== null) {
+    const out: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value)) out[key] = redactStrings(entry, redact);
+    return out as T;
+  }
+  return value;
 }
 
 /**
@@ -321,6 +684,12 @@ export class OmoSession {
 
   private turnSeq = 0;
   private messageSeq = 0;
+  /** How many `/compact`/`/autocompact` invocations this session has run. */
+  private commandSeq = 0;
+  /** How many compactions have started, so each pair of rows has its own id. */
+  private compactionSeq = 0;
+  /** Id of the compaction row still waiting for its `compaction_end`. */
+  private compactionItemId: string | undefined;
   private activeTurnId: string | null = null;
   private readonly textBuffers = new Map<string, string>();
   private readonly flushTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -338,14 +707,35 @@ export class OmoSession {
   private closed = false;
   /** True between `suspend()` and `resume()`, when no child process exists. */
   private suspended = false;
+  /** True while `open()` is still starting the child, before the session is live. */
+  private opening = false;
   /** What has already been published for each `task()` run, keyed by task id. */
   private readonly taskStates = new Map<string, TaskState>();
   private taskTimer: ReturnType<typeof setTimeout> | null = null;
   private taskScanning = false;
+  /** Set once a child reported the workers TypeScript extension would not load. */
+  private workersLoadFailed = false;
+  /** This session's MCP extension; replaced when its file disappears on resume. */
+  private mcpExtension: McpExtensionFile | undefined;
+  /** Credentials of the current extension, which a replacement refreshes. */
+  private mcpSecrets: readonly string[];
+  /** The live turn's timing sources, reset at each turn boundary. */
+  private turnRequestedAt: number | undefined;
+  private turnFirstDeltaAt: number | undefined;
+  private turnLastDeltaAt: number | undefined;
+  private turnTiming: TurnTiming | undefined;
+  private turnOutputTokens: number | undefined;
+  private turnCachedInputTokens: number | undefined;
+  /** The last assistant message's usage, which is where a real turn carries it. */
+  private turnUsage: ProviderUsage | undefined;
+  /** The last published turn usage; Paseo keeps one usage slot, so a context reading must repeat it. */
+  private lastTurnUsage: ProviderUsage | undefined;
 
   constructor(options: OmoSessionOptions) {
     this.options = options;
     this.config = options.config;
+    this.mcpExtension = options.mcpExtension;
+    this.mcpSecrets = options.mcpSecrets ?? [];
     this.proc = this.createProcess(options.sessionFile);
     this.unregisterSession = omoSessionRegistry.add(this);
   }
@@ -372,14 +762,30 @@ export class OmoSession {
       },
       onEvent: (event) => this.handleEvent(event),
       onExit: ({ code, stderr }) => {
+        this.noteWorkersLoadFailure(stderr);
         // A suspended session asked for this exit; reporting it would surface
-        // the pause as a crash and mark the agent failed in Paseo.
-        if (this.closed || this.suspended) return;
-        const detail = stderr.trim().split("\n").slice(-4).join("\n");
-        options.onRuntimeFailure(`OmO exited with code ${code ?? "null"}${detail ? `: ${detail}` : ""}`);
+        // the pause as a crash and mark the agent failed in Paseo. An exit while
+        // the session is still opening is the failed open itself: `open()`
+        // rethrows that refusal on its request, so publishing it here too would
+        // show the same lock twice.
+        if (this.closed || this.suspended || this.opening) return;
+        options.onRuntimeFailure(runtimeFailureMessage(code, stderr));
       },
-      log: options.log,
+      log: (message) => this.log(message),
     });
+  }
+
+  /**
+   * Remember that the workers source would not load, so the next spawn can use
+   * the bundle instead of paying the same failed load again.
+   */
+  private noteWorkersLoadFailure(stderr: string): void {
+    if (this.workersLoadFailed) return;
+    const tsPath = resolveWorkersExtension().tsPath;
+    if (tsPath === undefined) return;
+    if (!stderr.includes("Failed to load extension") || !stderr.includes(tsPath)) return;
+    this.workersLoadFailed = true;
+    this.log("workers extension failed to load from source; the next spawn uses the bundle");
   }
 
   get sessionId(): string {
@@ -421,7 +827,7 @@ export class OmoSession {
     if (this.todoCardReady === items) this.todoCardReady = undefined;
     await rememberPublishedTodo(this.todoMemoryKey, signature).catch((error: unknown) => {
       // Losing the note costs one duplicate card after a reload, not the card.
-      this.options.log(`todo card memory write failed: ${describe(error)}`);
+      this.log(`todo card memory write failed: ${describe(error)}`);
     });
   }
 
@@ -443,12 +849,63 @@ export class OmoSession {
     if (this.config.thinkingOption) args.push("--thinking", this.config.thinkingOption);
     if (this.config.mode === "auto") args.push("--approve");
     if (this.config.systemPrompt) args.push("--append-system-prompt", this.config.systemPrompt);
+    // One file per session, holding this session's servers only. It is created
+    // by the provider and removed when this session closes.
+    if (this.mcpExtension) args.push("--extension", this.mcpExtension.file);
+    // `paseo_workers` is how an agent drives Paseo's worker surface, so every
+    // OmO session loads it whether or not MCP servers were configured.
+    const resolved = resolveWorkersExtension();
+    const workers = selectWorkersExtension({
+      ...(resolved.tsPath === undefined ? {} : { tsPath: resolved.tsPath }),
+      ...(resolved.bundlePath === undefined ? {} : { bundlePath: resolved.bundlePath }),
+      tsLoadFailed: this.workersLoadFailed,
+      bunAvailable: bunAvailable(),
+    });
+    if (workers) args.push("--extension", workers);
+    // Paseo titles an agent from its session; OmO needs the name at spawn time.
+    const title = this.config.title?.trim();
+    if (title) args.push("--name", title);
     return args;
+  }
+
+  /** This session's classified credentials, or none. Tolerates partial harnesses. */
+  private get secrets(): readonly string[] {
+    return this.mcpSecrets ?? this.options.mcpSecrets ?? [];
+  }
+
+  /** Redact classified values from text headed for a published surface. */
+  private redact(text: string): string {
+    const secrets = this.secrets;
+    return secrets.length === 0 ? text : redactMcpSecrets(text, secrets);
+  }
+
+  /**
+   * True when `text` ends inside a classified value without being all of it.
+   *
+   * Publishing such a snapshot would put the value's prefix in the chat before
+   * the delta that completes it arrives, so the flush waits for more text. A
+   * value shorter than 4 characters is only redacted once complete: holding on
+   * a one- or two-character prefix would stall ordinary prose.
+   */
+  private holdsSecretPrefix(text: string): boolean {
+    for (const secret of this.secrets) {
+      if (secret.length < 4 || text.endsWith(secret)) continue;
+      for (let length = Math.min(secret.length - 1, text.length); length >= 1; length -= 1) {
+        if (text.endsWith(secret.slice(0, length))) return true;
+      }
+    }
+    return false;
   }
 
   private emit(event: ProviderEvent): void {
     if (this.closed && event.type !== "session.closed") return;
-    this.options.emit(event);
+    // Every published string is a boundary a credential must not cross: text,
+    // reasoning, tool detail and output, notices, permission titles, config.
+    this.options.emit(this.secrets.length === 0 ? event : redactStrings(event, (text) => this.redact(text)));
+  }
+
+  private log(message: string): void {
+    this.options.log(this.redact(message));
   }
 
   private item(item: ProviderTimelineItem): void {
@@ -500,33 +957,119 @@ export class OmoSession {
 
   /** Spawn, wait for the agent session to exist, and publish the opened state. */
   async open(requestId: string, history: "replay" | "skip"): Promise<void> {
-    this.proc.start();
-    this.state = await this.proc.call<OmoStateRecord>("get_state", {}, 240_000);
-    // What the chat already shows, so a reopened session does not redraw it.
-    this.lastTodoSignature = await lastPublishedTodo(this.todoMemoryKey);
-    await this.refreshCatalog();
+    this.opening = true;
+    try {
+      this.proc.start();
+      this.state = await this.proc.call<OmoStateRecord>("get_state", {}, 240_000);
+      // What the chat already shows, so a reopened session does not redraw it.
+      this.lastTodoSignature = await lastPublishedTodo(this.todoMemoryKey);
+      await this.refreshCatalog();
 
-    // Hoisted: under exactOptionalPropertyTypes a second call to persistence()
-    // inside the spread is not narrowed by the guard, so the optional property
-    // would widen back to `| undefined`.
-    const persistence = this.persistence();
-    const { title } = this.config;
+      // Hoisted: under exactOptionalPropertyTypes a second call to persistence()
+      // inside the spread is not narrowed by the guard, so the optional property
+      // would widen back to `| undefined`.
+      const persistence = this.persistence();
+      const title = this.config.title?.trim();
 
+      this.emit({
+        type: "session.opened",
+        requestId,
+        sessionId: this.sessionId,
+        capabilities: this.options.capabilities,
+        restoration: "core",
+        ...(persistence ? { persistence } : {}),
+        ...(title ? { title } : {}),
+        cwd: this.config.cwd,
+      });
+      // Mapping outcomes are known before the spawn and matter after the session
+      // exists, so they ride the opened state instead of the open request.
+      for (const notice of this.options.notices ?? []) {
+        this.emit({ type: "session.notice", sessionId: this.sessionId, notice });
+      }
+      this.emit({ type: "session.config", sessionId: this.sessionId, config: this.configState() });
+      this.publishCommands();
+      // A reopened conversation already has a live context window; publish it
+      // before the first turn so the footer starts from the real numbers.
+      await this.refreshContextUsage();
+      if (history === "replay") await this.replay();
+      // Paseo sends the first turn on `session.ready`, so the servers have to be
+      // attaching before it is published or the turn can race their tools.
+      await this.waitForInjectedMcp();
+      this.emit({ type: "session.ready", requestId, sessionId: this.sessionId });
+      this.scheduleTaskScan(TASK_POLL_ACTIVE_MS);
+    } catch (error) {
+      throw this.openFailure(error);
+    } finally {
+      this.opening = false;
+    }
+  }
+
+  /**
+   * A startup rejection, rewritten when the child was refused by the session lock.
+   *
+   * OmO's second opener answers nothing and exits, so `get_state` is rejected by
+   * its exit. Only the lock sentence is actionable, and it is rebuilt from the
+   * pid so no other stderr body - which can carry MCP credentials off the
+   * child's command line - reaches the daemon. Every other failure keeps the
+   * original error, whose message already names the exit code.
+   */
+  private openFailure(error: unknown): unknown {
+    const stderr = this.proc.stderr ?? "";
+    if (!LOCK_STDERR.test(stderr)) return error;
+    return new Error(runtimeFailureMessage(this.proc.exitCode ?? null, stderr));
+  }
+
+  /**
+   * Wait, bounded, for this session's injected MCP servers to reach `connected`.
+   *
+   * Phase 0 E: `startupTimeoutMs` only bounds OmO's own wait; it does not move
+   * the moment a server connects, so the provider observes the real
+   * `get_loaded_surfaces` status instead. A server that reports a terminal
+   * failure is not waited on, a server that never settles costs one notice, and
+   * the session opens either way: an MCP failure never fails the session.
+   */
+  private async waitForInjectedMcp(): Promise<void> {
+    const names = this.mcpExtension?.servers ?? [];
+    if (names.length === 0) return;
+    const pending = new Set(names);
+    const connected = new Set<string>();
+    const deadline = Date.now() + MCP_CONNECT_TIMEOUT_MS;
+    for (;;) {
+      const data = await this.proc
+        .call<{ mcpServers?: Array<{ name?: unknown; status?: unknown }> }>("get_loaded_surfaces", {}, 60_000)
+        .catch(() => undefined);
+      const statusOf = new Map<string, unknown>();
+      for (const row of Array.isArray(data?.mcpServers) ? data.mcpServers : []) {
+        if (typeof row !== "object" || row === null) continue;
+        if (typeof row.name === "string") statusOf.set(row.name, row.status);
+      }
+      for (const name of [...pending]) {
+        const status = statusOf.get(name);
+        if (status === "connected") {
+          pending.delete(name);
+          connected.add(name);
+        } else if (status === "degraded" || status === "failed" || status === "error") {
+          // Terminal: this server will not connect during this window.
+          pending.delete(name);
+        }
+      }
+      if (pending.size === 0 || this.closed || Date.now() >= deadline) break;
+      await new Promise<void>((resolve) => setTimeout(resolve, MCP_CONNECT_POLL_MS));
+    }
+    if (this.closed) return;
+    const missing = names.filter((name) => !connected.has(name));
+    if (missing.length === 0) return;
     this.emit({
-      type: "session.opened",
-      requestId,
+      type: "session.notice",
       sessionId: this.sessionId,
-      capabilities: this.options.capabilities,
-      restoration: "core",
-      ...(persistence ? { persistence } : {}),
-      ...(title ? { title } : {}),
-      cwd: this.config.cwd,
+      notice: {
+        // `timeout` means servers were still attaching at the deadline;
+        // `incomplete` means every missing one had already reported a failure.
+        id: pending.size > 0 ? "mcp-connect-timeout" : "mcp-connect-incomplete",
+        severity: "warning",
+        title: `${missing.length === 1 ? "MCP server" : "MCP servers"} did not connect: ${missing.join(", ")}`,
+      },
     });
-    this.emit({ type: "session.config", sessionId: this.sessionId, config: this.configState() });
-    this.publishCommands();
-    if (history === "replay") await this.replay();
-    this.emit({ type: "session.ready", requestId, sessionId: this.sessionId });
-    this.scheduleTaskScan(TASK_POLL_ACTIVE_MS);
   }
 
   // ------------------------------------------------------------- subagents
@@ -558,7 +1101,7 @@ export class OmoSession {
         for (const event of events) this.emit(event);
       }
     } catch (error) {
-      this.options.log(`task scan failed: ${describe(error)}`);
+      this.log(`task scan failed: ${describe(error)}`);
     } finally {
       this.taskScanning = false;
     }
@@ -588,13 +1131,13 @@ export class OmoSession {
       );
       this.models = toProviderModels(models);
     } catch (error) {
-      this.options.log(`get_available_models failed: ${describe(error)}`);
+      this.log(`get_available_models failed: ${describe(error)}`);
     }
     try {
       const commands = await this.proc.call<{ commands: OmoCommandRecord[] }>("get_commands", {}, 60_000);
-      this.commands = (commands.commands ?? []).filter((command) => command.syntax !== "dollar");
+      this.commands = commands.commands ?? [];
     } catch (error) {
-      this.options.log(`get_commands failed: ${describe(error)}`);
+      this.log(`get_commands failed: ${describe(error)}`);
     }
   }
 
@@ -602,17 +1145,93 @@ export class OmoSession {
     this.emit({
       type: "session.commands",
       sessionId: this.sessionId,
-      commands: this.commands.map((command) => ({
-        name: command.name,
-        description: command.description ?? `OmO ${command.name}`,
-      })),
+      commands: toProviderCommands(this.commands, (message) => this.log(message)),
     });
+  }
+
+  /** The prompt text a Paseo command invocation sends to OmO. */
+  commandText(name: string, args: string): string {
+    return promptCommand(this.commands, name, args);
+  }
+
+  /**
+   * Run the commands OmO exposes as RPC rather than as prompt text.
+   *
+   * Returns true when this method answered the command, false when the caller
+   * should send it to OmO as an ordinary slash prompt. Neither command starts a
+   * turn: `/compact` is answered by the compaction rows OmO emits, and
+   * `/autocompact` by the config it reports. A failure becomes a timeline error
+   * row only - a command Paseo offered must never end the session or reject its
+   * caller.
+   */
+  async runCommand(name: string, args: string, clientMessageId: string): Promise<boolean> {
+    const command = name.trim().replace(/^[$/]/, "");
+    if (command !== "compact" && command !== "autocompact") return false;
+    this.commandSeq += 1;
+    const seq = this.commandSeq;
+    this.publishVisibleText("user", `user-command-${seq}`, args ? `/${command} ${args}` : `/${command}`, {
+      clientMessageId,
+    });
+    this.emit({ type: "session.prompt_result", sessionId: this.sessionId, clientMessageId, result: { type: "completed" } });
+    try {
+      if (command === "compact") await this.runCompact(args);
+      else await this.runAutocompact(args);
+    } catch (error) {
+      this.item({ type: "error", id: `error-${command}-${seq}`, message: describe(error) });
+    }
+    return true;
+  }
+
+  /** `/compact [instructions]`: OmO names the free text `customInstructions`. */
+  private async runCompact(args: string): Promise<void> {
+    await this.proc.call("compact", args ? { customInstructions: args } : {}, 240_000);
+    await this.refreshSessionState();
+    // The window is smaller now; a fresh figure is what the footer should show.
+    await this.refreshContextUsage();
+  }
+
+  /** `/autocompact on|off|toggle`: flips this session's effective value. */
+  private async runAutocompact(args: string): Promise<void> {
+    const choice = args.trim().toLowerCase() || "toggle";
+    if (choice !== "on" && choice !== "off" && choice !== "toggle") {
+      throw new Error(`/autocompact takes on, off or toggle; got "${args.trim()}"`);
+    }
+    let current = this.state.autoCompactionEnabled;
+    if (typeof current !== "boolean") {
+      const state = await this.proc.call<OmoStateRecord>("get_state", {}, 60_000);
+      this.state = state;
+      current = state.autoCompactionEnabled === true;
+    }
+    const enabled = choice === "toggle" ? !current : choice === "on";
+    await this.proc.call("set_auto_compaction", { enabled }, 60_000);
+    // `set_auto_compaction` acknowledges without the new value; get_state is the
+    // only report of what this session now runs with.
+    await this.refreshSessionState();
+  }
+
+  /** Re-read `get_state` and republish the config it answers for. */
+  private async refreshSessionState(): Promise<void> {
+    try {
+      this.state = await this.proc.call<OmoStateRecord>("get_state", {}, 60_000);
+    } catch (error) {
+      this.log(`get_state refresh failed: ${describe(error)}`);
+      return;
+    }
+    this.emit({ type: "session.config", sessionId: this.sessionId, config: this.configState() });
   }
 
   configState(): ProviderConfigState {
     const settings: ProviderSetting[] = [
       { type: "toggle", id: "fastMode", label: "Priority tier", value: this.state.fastMode === true },
     ];
+    if (typeof this.state.autoCompactionEnabled === "boolean") {
+      settings.push({
+        type: "toggle",
+        id: "autoCompactionEnabled",
+        label: "Auto-compaction",
+        value: this.state.autoCompactionEnabled,
+      });
+    }
     const activeModel = this.state.model ? encodeModelId(this.state.model) : this.config.model;
     const known = this.models.some((model) => model.id === activeModel);
     const models =
@@ -650,7 +1269,7 @@ export class OmoSession {
       const data = await this.proc.call<{ messages?: unknown }>("get_messages", {}, 60_000);
       messages = data?.messages ?? data;
     } catch (error) {
-      this.options.log(`replay skipped: ${describe(error)}`);
+      this.log(`replay skipped: ${describe(error)}`);
       return;
     }
     if (!Array.isArray(messages)) return;
@@ -701,7 +1320,7 @@ export class OmoSession {
     try {
       data = await this.proc.call<{ entries?: unknown; leafId?: unknown }>("get_entries", {}, 60_000);
     } catch (error) {
-      this.options.log(`get_entries for replay skipped: ${describe(error)}`);
+      this.log(`get_entries for replay skipped: ${describe(error)}`);
       return [];
     }
     const byId = new Map<string, Json>();
@@ -766,6 +1385,7 @@ export class OmoSession {
     this.turnSeq += 1;
     const turnId = `turn-${this.turnSeq}`;
     this.activeTurnId = turnId;
+    this.beginTurnTracking();
     this.publishUserPrompt(`user-${this.turnSeq}`, clientMessageId, text);
     this.emit({ type: "session.prompt_result", sessionId: this.sessionId, clientMessageId, result: { type: "turn", turnId } });
     this.emit({ type: "session.turn", sessionId: this.sessionId, turnId, state: "started" });
@@ -784,6 +1404,7 @@ export class OmoSession {
   private failTurn(turnId: string, message: string): void {
     if (this.activeTurnId !== turnId) return;
     this.activeTurnId = null;
+    this.resetTurnTracking();
     this.emit({ type: "session.turn", sessionId: this.sessionId, turnId, state: "failed", error: { message } });
   }
 
@@ -842,6 +1463,73 @@ export class OmoSession {
     this.todoCardReady = undefined;
     this.pendingUserEchoes.length = 0;
     this.activeTurnId = null;
+    this.resetTurnTracking();
+  }
+
+  /** Start the clock a turn's footer metrics fall back to. */
+  private beginTurnTracking(): void {
+    this.turnRequestedAt = Date.now();
+    this.turnFirstDeltaAt = undefined;
+    this.turnLastDeltaAt = undefined;
+    this.turnTiming = undefined;
+    this.turnOutputTokens = undefined;
+    this.turnCachedInputTokens = undefined;
+    this.turnUsage = undefined;
+  }
+
+  private resetTurnTracking(): void {
+    this.turnRequestedAt = undefined;
+    this.turnFirstDeltaAt = undefined;
+    this.turnLastDeltaAt = undefined;
+    this.turnTiming = undefined;
+    this.turnOutputTokens = undefined;
+    this.turnCachedInputTokens = undefined;
+    this.turnUsage = undefined;
+  }
+
+  /**
+   * The timing rows this turn earned.
+   *
+   * Paseo's own providers stamp `durationMs`; OmO sends the message's real
+   * `timing` instead, so the provider derives TTFT/Speed/Model time itself.
+   */
+  private currentTurnMetrics(): ProviderMetric[] {
+    return turnMetrics({
+      ...(this.turnTiming !== undefined ? { timing: this.turnTiming } : {}),
+      requestedAt: this.turnRequestedAt ?? Date.now(),
+      ...(this.turnFirstDeltaAt !== undefined ? { firstDeltaAt: this.turnFirstDeltaAt } : {}),
+      ...(this.turnLastDeltaAt !== undefined ? { lastDeltaAt: this.turnLastDeltaAt } : {}),
+      ...(this.turnOutputTokens !== undefined ? { outputTokens: this.turnOutputTokens } : {}),
+      ...(this.turnCachedInputTokens !== undefined ? { cachedInputTokens: this.turnCachedInputTokens } : {}),
+    });
+  }
+
+  /** Remember the turn's first and latest assistant delta. */
+  private markDelta(): void {
+    const now = Date.now();
+    if (this.turnFirstDeltaAt === undefined) this.turnFirstDeltaAt = now;
+    this.turnLastDeltaAt = now;
+  }
+
+  /** Keep the last assistant message's real timing and output token count. */
+  private captureTurnTiming(message: Json): void {
+    const timing = message.timing;
+    if (typeof timing === "object" && timing !== null) {
+      const source = timing as Json;
+      const next: TurnTiming = {};
+      for (const key of ["requestedAt", "firstTokenAt", "lastTokenAt", "endedAt", "generationMs"] as const) {
+        const value = source[key];
+        if (typeof value === "number" && Number.isFinite(value)) next[key] = value;
+      }
+      if (Object.keys(next).length > 0) this.turnTiming = next;
+    }
+    const usage = message.usage;
+    if (typeof usage === "object" && usage !== null) {
+      const output = (usage as Json).output;
+      if (typeof output === "number" && Number.isFinite(output)) this.turnOutputTokens = output;
+      const cacheRead = (usage as Json).cacheRead;
+      if (typeof cacheRead === "number" && Number.isFinite(cacheRead)) this.turnCachedInputTokens = cacheRead;
+    }
   }
 
   /** True while this session has no child process, i.e. between suspend and resume. */
@@ -868,7 +1556,7 @@ export class OmoSession {
       try {
         await this.interrupt();
       } catch (error) {
-        this.options.log(`abort before suspend failed: ${describe(error)}`);
+        this.log(`abort before suspend failed: ${describe(error)}`);
       }
     }
 
@@ -896,6 +1584,9 @@ export class OmoSession {
   async resume(): Promise<void> {
     if (this.closed || !this.suspended) return;
     const sessionFile = this.durableSessionFile;
+    // The child is what reads the extension, and a file removed since the last
+    // spawn would only make the resumed session lose its MCP tools silently.
+    await this.ensureMcpExtension();
     this.proc = this.createProcess(sessionFile);
     this.suspended = false;
     this.proc.start();
@@ -905,6 +1596,46 @@ export class OmoSession {
     this.publishCommands();
     const persistence = this.persistence();
     if (persistence) this.emit({ type: "session.persistence", sessionId: this.sessionId, persistence });
+    // Repairs and updates call resume() directly, so the connect wait cannot
+    // live only in open().
+    await this.waitForInjectedMcp();
+  }
+
+  /**
+   * Rewrite or drop this session's MCP extension when its file is gone.
+   *
+   * Only a resume can find it missing: the temp directory is this process's own
+   * and a sweep skips it, so a deletion came from outside. The servers are
+   * re-mapped from the live config rather than remembered, because the config is
+   * what a regenerated file must describe. A config that no longer yields any
+   * server leaves the session without the extension instead of handing OmO a
+   * path that does not exist.
+   */
+  private async ensureMcpExtension(): Promise<void> {
+    const current = this.mcpExtension;
+    if (!current || existsSync(current.file)) return;
+    const mapping = mapMcpServers(this.config.mcpServers, {
+      ...process.env,
+      ...this.config.env,
+    } as Record<string, string>);
+    try {
+      await current.cleanup();
+    } catch (error) {
+      this.log(`MCP extension cleanup failed: ${describe(error)}`);
+    }
+    this.mcpSecrets = mapping.secrets;
+    if (mapping.servers.length === 0) {
+      this.mcpExtension = undefined;
+      this.log("MCP extension file is gone and no server can be re-injected; resuming without MCP tools");
+      return;
+    }
+    try {
+      this.mcpExtension = await createMcpExtensionFile(mapping, { sessionId: this.sessionId });
+      this.log(`re-injected ${mapping.servers.length} MCP server${mapping.servers.length === 1 ? "" : "s"} for this resume`);
+    } catch (error) {
+      this.mcpExtension = undefined;
+      this.log(`MCP extension could not be rewritten: ${redactMcpSecrets(describe(error), mapping.secrets)}`);
+    }
   }
 
   async configure(changes: {
@@ -921,10 +1652,12 @@ export class OmoSession {
     if (changes.mode) this.config = { ...this.config, mode: changes.mode };
     const fast = changes.settings?.fastMode;
     if (typeof fast === "boolean") await this.proc.call("set_fast_mode", { enabled: fast }, 60_000);
+    const auto = changes.settings?.autoCompactionEnabled;
+    if (typeof auto === "boolean") await this.proc.call("set_auto_compaction", { enabled: auto }, 60_000);
     try {
       this.state = await this.proc.call<OmoStateRecord>("get_state", {}, 60_000);
     } catch (error) {
-      this.options.log(`get_state after configure failed: ${describe(error)}`);
+      this.log(`get_state after configure failed: ${describe(error)}`);
     }
     this.emit({ type: "session.config", sessionId: this.sessionId, config: this.configState() });
   }
@@ -1032,7 +1765,15 @@ export class OmoSession {
     this.emit({ type: "session.permission_resolved", sessionId: this.sessionId, permissionId });
   }
 
-  close(): void {
+  /**
+   * Stop this session's OmO child and remove its temporary MCP extension.
+   *
+   * Nothing on disk that outlives the session is touched: the session JSONL is
+   * what a later reopen resumes from, so only this session's own temp directory
+   * is removed. Cleanup failures are logged and never thrown, because a session
+   * that is going away cannot fail its caller.
+   */
+  async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
     if (this.taskTimer !== null) {
@@ -1043,6 +1784,14 @@ export class OmoSession {
     for (const timer of this.flushTimers.values()) clearTimeout(timer);
     this.flushTimers.clear();
     this.proc.stop();
+    const extension = this.mcpExtension;
+    if (extension) {
+      try {
+        await extension.cleanup();
+      } catch (error) {
+        this.log(`MCP extension cleanup failed: ${describe(error)}`);
+      }
+    }
   }
 
   // ------------------------------------------------------------------- events
@@ -1053,6 +1802,7 @@ export class OmoSession {
         if (!this.activeTurnId) {
           this.turnSeq += 1;
           this.activeTurnId = `turn-${this.turnSeq}`;
+          this.beginTurnTracking();
           this.emit({ type: "session.turn", sessionId: this.sessionId, turnId: this.activeTurnId, state: "started" });
         }
         return;
@@ -1070,6 +1820,7 @@ export class OmoSession {
         const turnId = this.activeTurnId;
         if (!turnId) return;
         this.activeTurnId = null;
+        this.resetTurnTracking();
         this.emit({ type: "session.turn", sessionId: this.sessionId, turnId, state: "canceled" });
         return;
       }
@@ -1100,6 +1851,25 @@ export class OmoSession {
       case "thinking_level_changed":
         this.handleConfigChanged(event);
         return;
+      case "compaction_start":
+        this.compactionSeq += 1;
+        this.compactionItemId = `compaction-${this.compactionSeq}`;
+        this.publishCompaction("loading", event);
+        return;
+      case "compaction_end":
+        // A manual compact can race an automatic one, so end always closes the
+        // row the last start opened; an end with no start still gets its row.
+        if (this.compactionItemId === undefined) {
+          this.compactionSeq += 1;
+          this.compactionItemId = `compaction-${this.compactionSeq}`;
+        }
+        {
+          const failure = compactionFailure(event);
+          if (failure === undefined) this.publishCompaction("completed", event);
+          else this.publishCompactionError(failure);
+        }
+        this.compactionItemId = undefined;
+        return;
       case "continuation_error":
         this.item({
           type: "error",
@@ -1122,17 +1892,97 @@ export class OmoSession {
     }
 
     const turnId = this.activeTurnId;
-    if (!turnId) return;
+    if (!turnId) {
+      this.resetTurnTracking();
+      return;
+    }
     this.activeTurnId = null;
     if (event && event.willRetry === true) {
       this.activeTurnId = turnId;
       return;
     }
-    this.emit({ type: "session.turn", sessionId: this.sessionId, turnId, state: "completed" });
-    const usage = usageOf(event);
-    if (usage) this.emit({ type: "session.usage", sessionId: this.sessionId, turnId, usage });
+    const metrics = this.currentTurnMetrics();
+    // A real turn ends with `agent_end` carrying no `messages`: OmO reports the
+    // turn's usage on each assistant `message_end`, so the last one stands in.
+    const usage = usageOf(event) ?? this.turnUsage;
+    this.resetTurnTracking();
+    this.emit({
+      type: "session.turn",
+      sessionId: this.sessionId,
+      turnId,
+      state: "completed",
+      ...(metrics.length > 0 ? { metrics } : {}),
+    });
+    if (usage) {
+      this.lastTurnUsage = usage;
+      this.emit({ type: "session.usage", sessionId: this.sessionId, turnId, usage });
+    }
+    // The turn's own usage says nothing about how full the window is now; OmO
+    // only answers that from its stats, so read it for this turn's footer.
+    // todo 13 calls the same refresh after compaction.
+    void this.refreshContextUsage(turnId);
     const persistence = this.persistence();
     if (persistence) this.emit({ type: "session.persistence", sessionId: this.sessionId, persistence });
+  }
+
+  /**
+   * Publish how much of the context window the conversation currently occupies.
+   *
+   * OmO reports `contextUsage: null` when it has no window to measure (a fresh
+   * session, or one whose model declares none). That is not zero percent: omit
+   * the event entirely so Paseo keeps showing its previous/absent figure.
+   */
+  private async refreshContextUsage(turnId?: string): Promise<void> {
+    let data: { contextUsage?: unknown };
+    try {
+      data = await this.proc.call<{ contextUsage?: unknown }>("get_session_stats", {}, 60_000);
+    } catch (error) {
+      this.log(`get_session_stats failed: ${describe(error)}`);
+      return;
+    }
+    const raw = data?.contextUsage;
+    if (typeof raw !== "object" || raw === null) return;
+    const context = raw as Json;
+    if (typeof context.tokens !== "number" || typeof context.contextWindow !== "number") return;
+    this.emit({
+      type: "session.usage",
+      sessionId: this.sessionId,
+      ...(turnId !== undefined ? { turnId } : {}),
+      usage: {
+        ...this.lastTurnUsage,
+        contextWindowUsedTokens: context.tokens,
+        contextWindowMaxTokens: context.contextWindow,
+      },
+    });
+  }
+
+  /** One compaction row: `loading` when it starts, `completed` when it ends. */
+  private publishCompaction(status: "loading" | "completed", event: OmoEvent): void {
+    const id = this.compactionItemId;
+    if (id === undefined) return;
+    const result = typeof event.result === "object" && event.result !== null ? (event.result as Json) : undefined;
+    const preTokens = typeof result?.tokensBefore === "number" ? result.tokensBefore : event.preTokens;
+    const reason = typeof event.reason === "string" ? event.reason : undefined;
+    this.item({
+      type: "compaction",
+      id,
+      status,
+      ...(reason !== undefined ? { trigger: reason === "manual" ? ("manual" as const) : ("auto" as const) } : {}),
+      ...(status === "completed" && typeof preTokens === "number" ? { preTokens } : {}),
+    });
+  }
+
+  /**
+   * Replace a compaction's loading row with its failure, under the same id.
+   *
+   * A compaction that never finished must not read as one that did; the id is
+   * reused so the row the user is watching becomes the error instead of a
+   * second row appearing next to a success.
+   */
+  private publishCompactionError(reason: string): void {
+    const id = this.compactionItemId;
+    if (id === undefined) return;
+    this.item({ type: "error", id, message: this.redact(`Compaction failed: ${reason}`) });
   }
 
   private handleConfigChanged(event: OmoEvent): void {
@@ -1167,6 +2017,7 @@ export class OmoSession {
         this.textBuffers.set(this.streamItemId("assistant", contentIndex), "");
         return;
       case "text_delta": {
+        this.markDelta();
         const id = this.streamItemId("assistant", contentIndex);
         const next = (this.textBuffers.get(id) ?? "") + String(event.delta ?? "");
         this.textBuffers.set(id, next);
@@ -1183,6 +2034,7 @@ export class OmoSession {
         this.textBuffers.set(this.streamItemId("reasoning", contentIndex), "");
         return;
       case "thinking_delta": {
+        this.markDelta();
         const id = this.streamItemId("reasoning", contentIndex);
         const next = (this.textBuffers.get(id) ?? "") + String(event.delta ?? "");
         this.textBuffers.set(id, next);
@@ -1214,7 +2066,7 @@ export class OmoSession {
     this.flushTimers.set(id, timer);
   }
 
-  private flush(id: string, kind: "assistant" | "reasoning"): void {
+  private flush(id: string, kind: "assistant" | "reasoning", force = false): void {
     const timer = this.flushTimers.get(id);
     if (timer) {
       clearTimeout(timer);
@@ -1222,6 +2074,12 @@ export class OmoSession {
     }
     const text = this.textBuffers.get(id);
     if (text === undefined || text === "") return;
+    // A snapshot whose end is only the start of a classified value waits for
+    // the delta that completes it. A turn still ends: `flushAll` forces.
+    if (!force && this.holdsSecretPrefix(text)) {
+      this.scheduleFlush(id, kind);
+      return;
+    }
     if (kind === "reasoning") {
       this.item({ type: "reasoning", id, text });
       return;
@@ -1229,9 +2087,9 @@ export class OmoSession {
     this.publishVisibleText("assistant", id, text);
   }
 
-  private flushAll(): void {
+  private flushAll(force = true): void {
     for (const id of [...this.textBuffers.keys()]) {
-      this.flush(id, id.startsWith("reasoning-") ? "reasoning" : "assistant");
+      this.flush(id, id.startsWith("reasoning-") ? "reasoning" : "assistant", force);
     }
   }
 
@@ -1249,6 +2107,9 @@ export class OmoSession {
   private handleMessageEnd(raw: unknown): void {
     if (roleOf(raw) !== "assistant") return;
     const message = raw as Json;
+    this.captureTurnTiming(message);
+    const usage = usageFromValue(message.usage);
+    if (usage) this.turnUsage = usage;
     const content = message.content;
     if (Array.isArray(content)) {
       let published = false;
@@ -1521,25 +2382,59 @@ function messageToolCalls(content: unknown): Array<{ id: string; name: string; a
   return calls;
 }
 
-function usageOf(event: OmoEvent | undefined): { inputTokens?: number; outputTokens?: number } | undefined {
+/**
+ * Why a `compaction_end` reports no finished compaction, or undefined on success.
+ *
+ * OmO sends `result:null` with `errorMessage` when compaction failed and
+ * `aborted:true` when it was cancelled; only a `result` object means the
+ * conversation was actually compacted.
+ */
+export function compactionFailure(event: OmoEvent): string | undefined {
+  const error = typeof event.errorMessage === "string" ? event.errorMessage.trim() : "";
+  if (error) return error;
+  if (event.aborted === true) return "Compaction was cancelled";
+  if (event.result === null || event.result === undefined) return "Compaction did not complete";
+  return undefined;
+}
+
+export function usageOf(event: OmoEvent | undefined): ProviderUsage | undefined {
   if (!event) return undefined;
   const messages = event.messages;
   if (!Array.isArray(messages)) return undefined;
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index];
     if (typeof message !== "object" || message === null) continue;
-    const usage = (message as Json).usage;
-    if (typeof usage !== "object" || usage === null) continue;
-    const value = usage as Json;
-    const input = typeof value.input === "number" ? value.input : undefined;
-    const output = typeof value.output === "number" ? value.output : undefined;
-    if (input === undefined && output === undefined) continue;
-    return {
-      ...(input !== undefined ? { inputTokens: input } : {}),
-      ...(output !== undefined ? { outputTokens: output } : {}),
-    };
+    const usage = usageFromValue((message as Json).usage);
+    if (usage) return usage;
   }
   return undefined;
+}
+
+/**
+ * A Paseo usage read from one OmO `usage` object.
+ *
+ * OmO carries this on every assistant message (`message_end.message.usage`) and
+ * inside `agent_end.messages`; `cost` nests the price, and anything that is not
+ * a number stays unpublished so Paseo never renders a string as a cost.
+ */
+export function usageFromValue(value: unknown): ProviderUsage | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const record = value as Json;
+  const input = typeof record.input === "number" ? record.input : undefined;
+  const output = typeof record.output === "number" ? record.output : undefined;
+  const cached = typeof record.cacheRead === "number" ? record.cacheRead : undefined;
+  const cost = record.cost;
+  const total = typeof cost === "object" && cost !== null ? (cost as Json).total : undefined;
+  const totalCostUsd = typeof total === "number" ? total : undefined;
+  if (input === undefined && output === undefined && cached === undefined && totalCostUsd === undefined) {
+    return undefined;
+  }
+  return {
+    ...(input !== undefined ? { inputTokens: input } : {}),
+    ...(output !== undefined ? { outputTokens: output } : {}),
+    ...(cached !== undefined ? { cachedInputTokens: cached } : {}),
+    ...(totalCostUsd !== undefined ? { totalCostUsd } : {}),
+  };
 }
 
 export function describe(error: unknown): string {

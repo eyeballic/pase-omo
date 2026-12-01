@@ -3,7 +3,7 @@ import type { PluginClientContext, PluginTimelineItemProps } from "@getpaseo/plu
 import { useMemo } from "react";
 import { Text, View } from "react-native";
 
-import { WRAP_ROW_KIND, WRAP_ROW_VERSION, WrapRowSchema, wrapPluginItems, type WrapRow } from "../shared/wrap";
+import { WRAP_ROW_KIND, WRAP_ROW_VERSION, WrapRowSchema, wrapPluginItems, wrapUserMessageItems, type WrapRow } from "../shared/wrap";
 import { createWrapStyles, wrapCardModel } from "./wrap-visual";
 
 /**
@@ -36,7 +36,7 @@ export function contributeWrapClient(client: PluginClientContext): PluginCleanup
     client.addTimelineTransformer({
       id: "omo-wrap-user",
       query: { itemType: "user_message" },
-      transform: ({ item }) => wrapPluginItems(item),
+      transform: ({ item }) => wrapUserMessageItems(item),
     }),
     client.addTimelineTransformer({
       id: "omo-wrap-assistant",

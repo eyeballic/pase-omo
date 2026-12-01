@@ -82,10 +82,19 @@ const otherSession: DagSession = {
   runCount: 1,
 };
 
+const tab = {
+  setModified: () => {},
+  state: undefined,
+  setState: () => {},
+};
+
 const hostProps = {
   theme,
   host: { id: "host-1", label: "Host" },
   layout: { compact: false, platform: "web" as const },
+  params: { agentId: "agent-1" },
+  revision: 0,
+  tab,
 };
 
 function elements(node: unknown): Array<React.ReactElement<Record<string, unknown>>> {

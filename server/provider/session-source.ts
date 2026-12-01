@@ -16,11 +16,14 @@ import { listProjects as readProjects } from "../dag/projects.js";
  * Where a Paseo agent's OmO work lives: who owns it and which session file
  * carries it.
  *
- * Two record shapes reach this daemon. The legacy `omo` provider stores the
- * session file inside a plugin envelope in `runtimeInfo.sessionId`; Paseo's Pi
- * provider (`omo-native`) stores a bare UUID there and the file itself in
- * `persistence.nativeHandle`. Both resolve to the same session-id suffix and
- * the same on-disk store, so everything downstream reads one shape.
+ * Records reach this daemon in two shapes. The plugin shape (Paseo 0.18.1,
+ * e.g. `omo-mcp`) keeps the session file inside `plugin:{version,data:{sessionFile}}`
+ * envelopes in both `runtimeInfo.sessionId` and `persistence.sessionId`, with a
+ * copy at `persistence.metadata.pluginProviderPersistence.data.sessionFile`.
+ * Paseo's Pi provider (`omo-native`) stores a bare UUID in
+ * `runtimeInfo.sessionId` and the file itself in `persistence.nativeHandle`.
+ * All resolve to the same session-id suffix and the same on-disk store, so
+ * everything downstream reads one shape.
  */
 export type AgentOrigin = {
   provider: string | null;
@@ -72,7 +75,7 @@ function sessionIdOfFile(file: string): string {
   return underscore >= 0 ? name.slice(underscore + 1) : name;
 }
 
-/** The legacy plugin envelope keeps the session file inside `sessionId`. */
+/** The plugin envelope keeps the session file inside `sessionId`'s `data`. */
 function sessionFileFromRuntime(runtimeSessionId: string): string | null {
   const brace = runtimeSessionId.indexOf("{");
   if (brace < 0) return null;
@@ -90,7 +93,11 @@ type AgentRecord = {
   provider?: unknown;
   cwd?: unknown;
   runtimeInfo?: { sessionId?: unknown };
-  persistence?: { nativeHandle?: unknown };
+  persistence?: {
+    nativeHandle?: unknown;
+    sessionId?: unknown;
+    metadata?: { pluginProviderPersistence?: { data?: { sessionFile?: unknown } } };
+  };
 };
 
 /**
@@ -110,15 +117,19 @@ function originOf(record: AgentRecord): AgentOrigin {
   const served = supportsCapability(provider, "dag");
   const runtime = typeof record.runtimeInfo?.sessionId === "string" ? record.runtimeInfo.sessionId : null;
   const envelopeFile = runtime === null ? null : sessionFileFromRuntime(runtime);
+  // Metadata carries the same path as the runtime envelope; it is a fallback
+  // for records whose envelopes are missing or malformed, not a second truth.
+  const metadataFile = text(record.persistence?.metadata?.pluginProviderPersistence?.data?.sessionFile);
+  const metadata = isSessionFilePath(metadataFile) ? metadataFile : null;
   const nativeHandle = text(record.persistence?.nativeHandle);
-  const sessionFile = envelopeFile ?? (served && isSessionFilePath(nativeHandle) ? nativeHandle : null);
+  const sessionFile = envelopeFile ?? metadata ?? (served && isSessionFilePath(nativeHandle) ? nativeHandle : null);
   if (sessionFile !== null) {
     const id = sessionIdOfFile(sessionFile);
     return { provider, cwd, sessionId: id.length > 0 ? id : null, sessionFile };
   }
   // A runtime id with no envelope is Pi's bare UUID. An envelope that failed to
-  // parse is not an id: the legacy reader returned "unresolved" for it, and
-  // handing the raw envelope to the store would point every read at nothing.
+  // parse is not an id: the reader returns "unresolved" for it, and handing the
+  // raw envelope to the store would point every read at nothing.
   if (served && runtime !== null && !runtime.includes("{")) return { provider, cwd, sessionId: runtime };
   return { provider, cwd, sessionId: null };
 }

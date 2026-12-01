@@ -4,6 +4,7 @@ import {
   type ProviderConnection,
   type ProviderEvent,
   type ProviderInput,
+  type ProviderNotice,
   type ProviderRegistration,
   type ProviderSessionSummary,
 } from "@getpaseo/plugin/server/provider";
@@ -22,6 +23,13 @@ import {
   toProviderModels,
 } from "./omo-session.js";
 import { agentDir, readSessionHeaders, sameCwd, sessionsDir } from "./omo-store.js";
+import {
+  createMcpExtensionFile,
+  mapMcpServers,
+  redactMcpSecrets,
+  sweepStaleMcpExtensions,
+  type McpExtensionFile,
+} from "./mcp-injection.js";
 
 const CAPABILITIES = [
   "prompt.message",
@@ -113,34 +121,53 @@ async function probeCatalog(
   }
 }
 
-export function createOmoProvider(): ProviderRegistration {
+/** Knobs a provider variant can turn on without changing the shared factory. */
+export interface OmoProviderFeatures {
+  /** Inject the session's `mcpServers` through a per-session MCP extension. */
+  mcpInjection?: boolean;
+}
+
+/** Overrides for one registered provider variant; every field defaults to `omo`. */
+export interface OmoProviderOptions {
+  id?: string;
+  label?: string;
+  description?: string;
+  capabilities?: readonly string[];
+  features?: OmoProviderFeatures;
+}
+
+export function createOmoProvider(options: OmoProviderOptions = {}): ProviderRegistration {
+  const id = options.id ?? PROVIDER_ID;
+  const capabilities = options.capabilities ?? CAPABILITIES;
+  const features = options.features ?? { mcpInjection: false };
   return {
-    id: PROVIDER_ID,
-    label: PROVIDER_LABEL,
-    description: "OmO (oh-my-openagent) running as a native Paseo agent",
+    id,
+    label: options.label ?? PROVIDER_LABEL,
+    description: options.description ?? "OmO (oh-my-openagent) running as a native Paseo agent",
     icon: "icon.svg",
     // The launch path alone is not a catalog identity: adding a model to OmO's
     // own config changes the answer the CLI gives without changing how the CLI
     // is invoked. Folding in the model config's fingerprint makes the key move
     // when the models do, which is what makes the daemon re-ask instead of
-    // reusing a catalog that no longer matches omo.json / models.json.
+    // reusing a catalog that no longer matches omo.json / models.json. The id
+    // prefix keeps `omo` and `omo-mcp` catalogs from sharing one cache entry.
     async getCatalogCacheKey() {
       try {
         const launch = resolveOmoLaunch();
         const fingerprint = await modelConfigFingerprint();
-        return `${launch.command}|${launch.base.join(" ")}|${fingerprint}`;
+        return `${id}|${launch.command}|${launch.base.join(" ")}|${fingerprint}`;
       } catch {
         return undefined;
       }
     },
     async connect(request) {
       if (!request.versions.includes(1)) throw new Error("Provider protocol version 1 is required");
-      return createOmoConnection(negotiateProviderCapabilities(request.capabilities, CAPABILITIES));
+      return createOmoConnection(negotiateProviderCapabilities(request.capabilities, capabilities), features);
     },
   };
 }
 
-function createOmoConnection(capabilities: readonly string[]): ProviderConnection {
+function createOmoConnection(capabilities: readonly string[], features: OmoProviderFeatures): ProviderConnection {
   const listeners = new Set<(event: ProviderEvent) => void>();
   const sessions = new Map<string, OmoSession>();
   /** The scope each live session was opened under, for its own configure calls. */
@@ -153,6 +180,15 @@ function createOmoConnection(capabilities: readonly string[]): ProviderConnectio
   /** cwd and agent directory the cached `catalog` answers for. */
   let catalogScope: ProbeScope | undefined;
   let closed = false;
+
+  // Directories a crashed run left behind are garbage no session can refer to,
+  // so one sweep per connection is enough. It must not hold up the first open.
+  void sweepStaleMcpExtensions().then(
+    (removed) => {
+      if (removed.length > 0) log(`removed ${removed.length} stale MCP extension director${removed.length === 1 ? "y" : "ies"}`);
+    },
+    (error: unknown) => log(`MCP extension sweep failed: ${describe(error)}`),
+  );
 
   const emit = (event: ProviderEvent): void => {
     if (closed) return;
@@ -250,12 +286,63 @@ function createOmoConnection(capabilities: readonly string[]): ProviderConnectio
         ? ((stored as { sessionFile: string }).sessionFile as string)
         : undefined;
     log(`opening session ${input.sessionId} via ${launch.origin}${sessionFile ? " (resume)" : ""}`);
+    // The extension file is written from what this open request carries, never
+    // from a stored record: a server injected at open time (a Hindsight hook,
+    // for instance) exists only here, and a daemon restart has no earlier file
+    // to reuse.
+    const notices: ProviderNotice[] = [];
+    let mcpExtension: McpExtensionFile | undefined;
+    let mcpSecrets: string[] = [];
+    if (features.mcpInjection !== false && Object.keys(config.mcpServers).length > 0) {
+      // `${VAR}` resolves against the session's own environment, as OmO expands
+      // nothing in an extension declaration.
+      const mapping = mapMcpServers(config.mcpServers, { ...process.env, ...config.env } as Record<string, string>);
+      mcpSecrets = mapping.secrets;
+      mapping.skipped.forEach((skipped, index) => {
+        // A server whose name is empty still needs its own id: the index is the
+        // only part of the name that is unique then.
+        const label = skipped.name.trim() || String(index);
+        notices.push({
+          id: `mcp-skip-${label}`,
+          severity: "warning",
+          title: `MCP server "${skipped.name}" was not injected`,
+          description: skipped.reason,
+        });
+      });
+      mapping.warnings.forEach((warning) => {
+        notices.push({
+          id: `mcp-warning-${warning.name}`,
+          severity: "warning",
+          title: `MCP server "${warning.name}": ${warning.reason}`,
+        });
+      });
+      if (mapping.servers.length > 0) {
+        try {
+          mcpExtension = await createMcpExtensionFile(mapping, { sessionId: input.sessionId });
+        } catch (error) {
+          // A file this process cannot write costs the MCP tools, not the
+          // session. The reason is redacted because a syntax-check failure
+          // quotes the file, which holds the server declarations.
+          log(`MCP extension for ${input.sessionId} was not written: ${redactMcpSecrets(describe(error), mcpSecrets)}`);
+          notices.push({
+            id: "mcp-extension-failed",
+            severity: "warning",
+            title: "MCP servers were not injected",
+            description: "The session-scoped MCP extension could not be written; the session opened without them.",
+          });
+        }
+      }
+    }
     const session = new OmoSession({
       paseoSessionId: input.sessionId,
       launch,
       config,
       capabilities,
+      features,
       ...(sessionFile ? { sessionFile } : {}),
+      ...(mcpExtension ? { mcpExtension } : {}),
+      ...(mcpSecrets.length > 0 ? { mcpSecrets } : {}),
+      ...(notices.length > 0 ? { notices } : {}),
       emit,
       log,
       onRuntimeFailure: (message) => {
@@ -268,7 +355,7 @@ function createOmoConnection(capabilities: readonly string[]): ProviderConnectio
       await session.open(input.requestId, input.history);
     } catch (error) {
       sessions.delete(input.sessionId);
-      session.close();
+      await session.close();
       throw error;
     }
   }
@@ -306,7 +393,10 @@ function createOmoConnection(capabilities: readonly string[]): ProviderConnectio
         const session = requireSession(input.sessionId);
         if (input.prompt.input.type === "command") {
           const args = input.prompt.input.arguments.trim();
-          const text = `/${input.prompt.input.name}${args ? ` ${args}` : ""}`;
+          // `compact` and `autocompact` are RPC calls, not prompt text; every
+          // other command keeps the slash/dollar prompt mapping.
+          if (await session.runCommand(input.prompt.input.name, args, input.prompt.clientMessageId)) return;
+          const text = session.commandText(input.prompt.input.name, args);
           session.prompt(input.prompt.clientMessageId, text, [], input.prompt.delivery === "steer");
           return;
         }
@@ -366,7 +456,9 @@ function createOmoConnection(capabilities: readonly string[]): ProviderConnectio
       case "session.close": {
         const session = sessions.get(input.sessionId);
         sessions.delete(input.sessionId);
-        session?.close();
+        // Awaiting is what makes the temp extension stay until the child that
+        // reads it is gone, and what lets a caller rely on its removal.
+        await session?.close();
         emit({ type: "session.closed", sessionId: input.sessionId });
         emit({ type: "request.completed", requestId: input.requestId });
         return;
@@ -399,7 +491,11 @@ function createOmoConnection(capabilities: readonly string[]): ProviderConnectio
       if (input.type !== "session.open" && "sessionId" in input && !sessions.has(input.sessionId)) {
         throw new Error(`Unknown OmO session: ${input.sessionId}`);
       }
-      requireProviderCapabilities(capabilities, input);
+      // An unsupported rewind scope is answered in dispatch, so it fails the
+      // request instead of throwing out of the send call.
+      const unsupportedRewind =
+        input.type === "session.revert" && input.scope !== "conversation";
+      if (!unsupportedRewind) requireProviderCapabilities(capabilities, input);
       queueMicrotask(() => {
         if (closed) return;
         void dispatch(input).catch((error: unknown) => log(`dispatch failed: ${describe(error)}`));
@@ -414,7 +510,7 @@ function createOmoConnection(capabilities: readonly string[]): ProviderConnectio
       closed = true;
       const open = [...sessions.values()];
       sessions.clear();
-      for (const session of open) session.close();
+      await Promise.all(open.map((session) => session.close()));
       listeners.clear();
     },
   };
