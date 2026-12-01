@@ -1413,7 +1413,18 @@ export class OmoSession {
     this.emit({ type: "session.prompt_result", sessionId: this.sessionId, clientMessageId, result: { type: "turn", turnId } });
     this.emit({ type: "session.turn", sessionId: this.sessionId, turnId, state: "started" });
     void this.proc
-      .call("prompt", { message: text, ...(images.length > 0 ? { images } : {}) }, 24 * 60 * 60 * 1000)
+      .call<{ disposition?: string }>(
+        "prompt",
+        { message: text, ...(images.length > 0 ? { images } : {}) },
+        24 * 60 * 60 * 1000,
+      )
+      .then((result) => {
+        // A local command (`/todo`, …) is consumed by OmO's input handler and
+        // starts no run, so no agent_end will ever close this turn: the prompt
+        // response itself is the completion signal. A later agent_end is a
+        // no-op because completeTurn has already cleared activeTurnId.
+        if (result?.disposition === "handled") this.completeTurn(undefined);
+      })
       .catch((error: unknown) => {
         this.item({ type: "error", id: `error-${turnId}`, message: describe(error) });
         this.failTurn(turnId, describe(error));
