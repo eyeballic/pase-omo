@@ -54,6 +54,7 @@ export class OmoProcess {
     { resolve(value: OmoResponse): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }
   >();
   private exited = false;
+  private stdinBroken = false;
   private lastExitCode: number | null | undefined;
   private resolveExit: (() => void) | undefined;
   /**
@@ -99,12 +100,19 @@ export class OmoProcess {
     child.stderr.on("data", (chunk: string) => {
       this.stderrTail = (this.stderrTail + chunk).slice(-STDERR_LIMIT);
     });
+    // A child that exits before the first write makes stdin emit EPIPE. Without
+    // this listener Node's default EventEmitter throw kills the plugin process.
+    child.stdin.on("error", (error: NodeJS.ErrnoException) => {
+      this.stdinBroken = true;
+      this.settleAllWith(new Error(`OmO process stdin is closed: ${error.message}`));
+    });
     child.on("error", (error) => {
       this.settleAllWith(new Error(`OmO process failed to start: ${error.message}`));
       this.finish(null, null);
     });
     child.on("exit", (code, signal) => {
-      this.settleAllWith(new Error(`OmO process exited (code ${code ?? "null"})`));
+      this.stdinBroken = true;
+      this.settleAllWith(new Error(`OmO process stdin is closed (process exited, code ${code ?? "null"})`));
       this.finish(code, signal);
     });
   }
@@ -162,7 +170,10 @@ export class OmoProcess {
   /** Send a command and await its correlated response. */
   request(command: string, params: Record<string, unknown> = {}, timeoutMs = REQUEST_TIMEOUT_MS): Promise<OmoResponse> {
     const child = this.child;
-    if (!child || this.exited) return Promise.reject(new Error("OmO process is not running"));
+    if (!child) return Promise.reject(new Error("OmO process is not running"));
+    if (this.exited || this.stdinBroken || child.stdin.destroyed) {
+      return Promise.reject(new Error("OmO process stdin is closed"));
+    }
     const id = randomUUID();
     const payload = JSON.stringify({ ...params, id, type: command });
     return new Promise<OmoResponse>((resolve, reject) => {
@@ -171,12 +182,19 @@ export class OmoProcess {
         reject(new Error(`OmO command timed out: ${command}`));
       }, timeoutMs);
       this.pending.set(id, { resolve, reject, timer });
-      child.stdin.write(`${payload}\n`, (error) => {
-        if (!error) return;
+      const fail = (error: Error): void => {
+        this.stdinBroken = true;
         this.pending.delete(id);
         clearTimeout(timer);
-        reject(new Error(`OmO stdin write failed: ${error.message}`));
-      });
+        reject(new Error(`OmO process stdin is closed: ${error.message}`));
+      };
+      try {
+        child.stdin.write(`${payload}\n`, (error) => {
+          if (error) fail(error);
+        });
+      } catch (error) {
+        fail(error as Error);
+      }
     });
   }
 
@@ -190,8 +208,14 @@ export class OmoProcess {
   /** One-way record; used for `extension_ui_response`, whose id is not ours. */
   notify(record: Record<string, unknown>): void {
     const child = this.child;
-    if (!child || this.exited) return;
-    child.stdin.write(`${JSON.stringify(record)}\n`);
+    if (!child || this.exited || this.stdinBroken) return;
+    try {
+      child.stdin.write(`${JSON.stringify(record)}\n`, (error) => {
+        if (error) this.stdinBroken = true;
+      });
+    } catch {
+      this.stdinBroken = true;
+    }
   }
 
   /**
