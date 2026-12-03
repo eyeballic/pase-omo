@@ -42,12 +42,18 @@ function turnHarness(stats: unknown) {
     pendingUserEchoes: [],
     pendingTodoItems: undefined,
     lastTodoSignature: undefined,
+    turnSteps: [],
+    turnToolStarts: new Map<string, number>(),
+    turnToolRuns: [],
+    turnUsage: undefined,
+    lastReplyUsage: undefined,
+    lastTurnUsage: undefined,
     proc: { call, stop: vi.fn() },
   });
   return { session, events, logs, call };
 }
 
-function openHarness(stats: unknown) {
+function openHarness(stats: unknown, capabilities?: readonly string[]) {
   const events: ProviderEvent[] = [];
   const logs: string[] = [];
   const call = vi.fn(async (command: string) => {
@@ -72,6 +78,7 @@ function openHarness(stats: unknown) {
       config,
       log: (message: string) => logs.push(message),
       emit: (event: ProviderEvent) => events.push(event),
+      ...(capabilities !== undefined ? { capabilities } : {}),
     },
     config,
     closed: false,
@@ -276,6 +283,41 @@ test("open publishes the context window without a turnId", async () => {
     usage: { contextWindowUsedTokens: 1024, contextWindowMaxTokens: 200000 },
   });
   expect(usage && "turnId" in usage).toBe(false);
+
+  session["closed"] = true;
+  if (session["taskTimer"] !== null) clearTimeout(session["taskTimer"]);
+});
+
+test("open publishes session metrics from the one stats call", async () => {
+  const { session, events, call } = openHarness(
+    {
+      contextUsage: { tokens: 1024, contextWindow: 200000, percent: 0.5 },
+      tokens: { input: 5000, output: 900 },
+      cost: 0.045,
+      costUnknown: true,
+      toolCalls: 3,
+      failures: { requests: 4, erroredRequests: 1, abortedRequests: 0, failedDurationMs: 1200 },
+    },
+    ["session.metrics"],
+  );
+
+  await session.open("open-1", "skip");
+  expect(call.mock.calls.filter(([command]) => command === "get_session_stats")).toHaveLength(1);
+
+  const metrics = events.find(
+    (event): event is Extract<ProviderEvent, { type: "session.metrics" }> => event.type === "session.metrics",
+  );
+  expect(metrics?.metrics).toEqual([
+    { label: "Tokens", value: "5.0K ↑ · 900 ↓" },
+    { label: "Cost", value: "≥$0.045" },
+    { label: "Tool calls", value: "3" },
+    { label: "Failures", value: "1/4", tone: "warning" },
+    { label: "Failed time", value: "1.2s" },
+  ]);
+  expect(usageEvents(events).at(-1)?.usage).toMatchObject({
+    contextWindowUsedTokens: 1024,
+    contextWindowMaxTokens: 200000,
+  });
 
   session["closed"] = true;
   if (session["taskTimer"] !== null) clearTimeout(session["taskTimer"]);

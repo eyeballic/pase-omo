@@ -22,7 +22,15 @@ import type { OmoProviderFeatures } from "./provider.js";
 import { omoSessionRegistry } from "./session-registry.js";
 import type { OmoLaunch } from "./omo-cli.js";
 import { createMcpExtensionFile, type McpExtensionFile, mapMcpServers, redactMcpSecrets } from "./mcp-injection.js";
-import { type TurnTiming, turnMetrics } from "./omo-metrics.js";
+import {
+  type SessionStats,
+  type TurnStep,
+  type TurnStepUsage,
+  type TurnTiming,
+  mergeTimeIntervals,
+  sessionMetrics,
+  turnMetrics,
+} from "./omo-metrics.js";
 import { type OmoEvent, OmoProcess } from "./omo-process.js";
 import { todoItems, toolCallDetail, toolResultText } from "./tool-detail.js";
 import { finalTodoPublication, holdTodo, type TodoPublishItem } from "./todo-publish.js";
@@ -746,11 +754,16 @@ export class OmoSession {
   private turnRequestedAt: number | undefined;
   private turnFirstDeltaAt: number | undefined;
   private turnLastDeltaAt: number | undefined;
-  private turnTiming: TurnTiming | undefined;
-  private turnOutputTokens: number | undefined;
-  private turnCachedInputTokens: number | undefined;
+  /** Every assistant step of the live turn, in arrival order. */
+  private turnSteps: TurnStep[] = [];
+  /** Start of each running tool of the live turn, keyed by `toolCallId`. */
+  private turnToolStarts = new Map<string, number>();
+  /** Finished tool intervals of the live turn; still-running tools contribute nothing. */
+  private turnToolRuns: Array<[number, number]> = [];
   /** The last assistant message's usage, which is where a real turn carries it. */
   private turnUsage: ProviderUsage | undefined;
+  /** The last assistant reply's full usage, which the session cache row describes. */
+  private lastReplyUsage: TurnStepUsage | undefined;
   /** The last published turn usage; Paseo keeps one usage slot, so a context reading must repeat it. */
   private lastTurnUsage: ProviderUsage | undefined;
 
@@ -1514,9 +1527,9 @@ export class OmoSession {
     this.turnRequestedAt = Date.now();
     this.turnFirstDeltaAt = undefined;
     this.turnLastDeltaAt = undefined;
-    this.turnTiming = undefined;
-    this.turnOutputTokens = undefined;
-    this.turnCachedInputTokens = undefined;
+    this.turnSteps = [];
+    this.turnToolStarts = new Map();
+    this.turnToolRuns = [];
     this.turnUsage = undefined;
   }
 
@@ -1524,26 +1537,36 @@ export class OmoSession {
     this.turnRequestedAt = undefined;
     this.turnFirstDeltaAt = undefined;
     this.turnLastDeltaAt = undefined;
-    this.turnTiming = undefined;
-    this.turnOutputTokens = undefined;
-    this.turnCachedInputTokens = undefined;
+    this.turnSteps = [];
+    this.turnToolStarts = new Map();
+    this.turnToolRuns = [];
+    this.turnUsage = undefined;
+  }
+
+  /** Drop a failed attempt's steps and tool clock; the turn itself stays open. */
+  private resetRetryTracking(): void {
+    this.turnFirstDeltaAt = undefined;
+    this.turnLastDeltaAt = undefined;
+    this.turnSteps = [];
+    this.turnToolStarts = new Map();
+    this.turnToolRuns = [];
     this.turnUsage = undefined;
   }
 
   /**
-   * The timing rows this turn earned.
+   * The footer rows this turn earned.
    *
-   * Paseo's own providers stamp `durationMs`; OmO sends the message's real
-   * `timing` instead, so the provider derives TTFT/Speed/Model time itself.
+   * Paseo's own providers stamp `durationMs`; OmO sends each assistant step's
+   * real `timing` and `usage` instead, so the provider sums the steps itself.
    */
-  private currentTurnMetrics(): ProviderMetric[] {
+  private currentTurnMetrics(completedAt: number): ProviderMetric[] {
+    const toolTimeMs = totalToolTime(this.turnToolRuns);
     return turnMetrics({
-      ...(this.turnTiming !== undefined ? { timing: this.turnTiming } : {}),
-      requestedAt: this.turnRequestedAt ?? Date.now(),
+      steps: this.turnSteps,
+      requestedAt: this.turnRequestedAt ?? completedAt,
+      completedAt,
       ...(this.turnFirstDeltaAt !== undefined ? { firstDeltaAt: this.turnFirstDeltaAt } : {}),
-      ...(this.turnLastDeltaAt !== undefined ? { lastDeltaAt: this.turnLastDeltaAt } : {}),
-      ...(this.turnOutputTokens !== undefined ? { outputTokens: this.turnOutputTokens } : {}),
-      ...(this.turnCachedInputTokens !== undefined ? { cachedInputTokens: this.turnCachedInputTokens } : {}),
+      ...(toolTimeMs !== undefined ? { toolTimeMs } : {}),
     });
   }
 
@@ -1554,8 +1577,9 @@ export class OmoSession {
     this.turnLastDeltaAt = now;
   }
 
-  /** Keep the last assistant message's real timing and output token count. */
-  private captureTurnTiming(message: Json): void {
+  /** Append one assistant step: its timing, model and full usage. */
+  private captureTurnStep(message: Json): void {
+    const step: TurnStep = {};
     const timing = message.timing;
     if (typeof timing === "object" && timing !== null) {
       const source = timing as Json;
@@ -1564,15 +1588,17 @@ export class OmoSession {
         const value = source[key];
         if (typeof value === "number" && Number.isFinite(value)) next[key] = value;
       }
-      if (Object.keys(next).length > 0) this.turnTiming = next;
+      if (Object.keys(next).length > 0) step.timing = next;
     }
-    const usage = message.usage;
-    if (typeof usage === "object" && usage !== null) {
-      const output = (usage as Json).output;
-      if (typeof output === "number" && Number.isFinite(output)) this.turnOutputTokens = output;
-      const cacheRead = (usage as Json).cacheRead;
-      if (typeof cacheRead === "number" && Number.isFinite(cacheRead)) this.turnCachedInputTokens = cacheRead;
+    const usage = stepUsageFromValue(message.usage);
+    if (usage) {
+      step.usage = usage;
+      this.lastReplyUsage = usage;
     }
+    if (typeof message.model === "string") step.model = message.model;
+    if (typeof message.responseModel === "string") step.responseModel = message.responseModel;
+    if (typeof message.thinkingLevel === "string") step.thinkingLevel = message.thinkingLevel;
+    this.turnSteps.push(step);
   }
 
   /** True while this session has no child process, i.e. between suspend and resume. */
@@ -1945,9 +1971,11 @@ export class OmoSession {
     this.activeTurnId = null;
     if (event && event.willRetry === true) {
       this.activeTurnId = turnId;
+      this.resetRetryTracking();
       return;
     }
-    const metrics = this.currentTurnMetrics();
+    const completedAt = Date.now();
+    const metrics = this.currentTurnMetrics(completedAt);
     // A real turn ends with `agent_end` carrying no `messages`: OmO reports the
     // turn's usage on each assistant `message_end`, so the last one stands in.
     const usage = usageOf(event) ?? this.turnUsage;
@@ -1974,17 +2002,26 @@ export class OmoSession {
   /**
    * Publish how much of the context window the conversation currently occupies.
    *
-   * OmO reports `contextUsage: null` when it has no window to measure (a fresh
-   * session, or one whose model declares none). That is not zero percent: omit
-   * the event entirely so Paseo keeps showing its previous/absent figure.
+   * The same `get_session_stats` answer also carries the session totals, so one
+   * call feeds both the context meter and the session footer. `contextUsage`
+   * being null is not zero percent: Paseo keeps its previous/absent figure.
    */
   private async refreshContextUsage(turnId?: string): Promise<void> {
-    let data: { contextUsage?: unknown };
+    let data: SessionStats & { contextUsage?: unknown };
     try {
-      data = await this.proc.call<{ contextUsage?: unknown }>("get_session_stats", {}, 60_000);
+      data = await this.proc.call<SessionStats & { contextUsage?: unknown }>("get_session_stats", {}, 60_000);
     } catch (error) {
       this.log(`get_session_stats failed: ${describe(error)}`);
       return;
+    }
+    if (this.options.capabilities?.includes("session.metrics") === true) {
+      const metrics = sessionMetrics({
+        stats: data ?? {},
+        ...(this.lastReplyUsage !== undefined ? { lastReply: this.lastReplyUsage } : {}),
+      });
+      if (metrics.length > 0) {
+        this.emit({ type: "session.metrics", sessionId: this.sessionId, metrics });
+      }
     }
     const raw = data?.contextUsage;
     if (typeof raw !== "object" || raw === null) return;
@@ -2153,7 +2190,7 @@ export class OmoSession {
   private handleMessageEnd(raw: unknown): void {
     if (roleOf(raw) !== "assistant") return;
     const message = raw as Json;
-    this.captureTurnTiming(message);
+    this.captureTurnStep(message);
     const usage = usageFromValue(message.usage);
     if (usage) this.turnUsage = usage;
     const content = message.content;
@@ -2216,6 +2253,15 @@ export class OmoSession {
     const callId = typeof event.toolCallId === "string" ? event.toolCallId : undefined;
     const toolName = typeof event.toolName === "string" ? event.toolName : "tool";
     if (!callId) return;
+    if (event.type === "tool_execution_start") {
+      this.turnToolStarts.set(callId, Date.now());
+    } else if (event.type === "tool_execution_end") {
+      const startedAt = this.turnToolStarts.get(callId);
+      if (startedAt !== undefined) {
+        this.turnToolStarts.delete(callId);
+        this.turnToolRuns.push([startedAt, Date.now()]);
+      }
+    }
     const known = this.toolCalls.get(callId);
     const args = event.args !== undefined ? event.args : known?.args;
     this.toolCalls.set(callId, { name: toolName, args });
@@ -2454,6 +2500,27 @@ export function usageOf(event: OmoEvent | undefined): ProviderUsage | undefined 
     if (usage) return usage;
   }
   return undefined;
+}
+
+/** Every finite field of one OmO assistant `usage`, including the prompt-cache write. */
+function stepUsageFromValue(value: unknown): TurnStepUsage | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const record = value as Json;
+  const usage: TurnStepUsage = {};
+  for (const key of ["input", "output", "cacheRead", "cacheWrite"] as const) {
+    const field = record[key];
+    if (typeof field === "number" && Number.isFinite(field)) usage[key] = field;
+  }
+  const cost = record.cost;
+  const total = typeof cost === "object" && cost !== null ? (cost as Json).total : undefined;
+  if (typeof total === "number" && Number.isFinite(total)) usage.costTotal = total;
+  return Object.keys(usage).length > 0 ? usage : undefined;
+}
+
+/** Wall time of a turn's tools, overlapping runs counted once. */
+function totalToolTime(intervals: readonly (readonly [number, number])[]): number | undefined {
+  if (intervals.length === 0) return undefined;
+  return mergeTimeIntervals(intervals).reduce((sum, [start, end]) => sum + (end - start), 0);
 }
 
 /**

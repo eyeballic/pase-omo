@@ -38,6 +38,9 @@ const CAPABILITIES = [
   "prompt.steer",
   "session.configure",
   "session.list",
+  // Whole-session footer rows (tokens, cost, tool calls, failures), published
+  // from the one `get_session_stats` answer the context meter already reads.
+  "session.metrics",
   "session.persistence",
   // Rewinding a conversation moves OmO's session leaf with `navigate_tree`; the
   // daemon then replays the provider history for the new branch.

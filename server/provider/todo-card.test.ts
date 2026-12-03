@@ -69,6 +69,9 @@ test("retains an unpublished card across a failed append and an unchanged turn",
     state: {},
     activeTurnId: null,
     pendingTodoItems: items,
+    turnSteps: [],
+    turnToolStarts: new Map<string, number>(),
+    turnToolRuns: [],
   });
   vi.mocked(rememberPublishedTodo).mockClear();
   session["completeTurn"](undefined);

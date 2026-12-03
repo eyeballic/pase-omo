@@ -59,6 +59,12 @@ describe("createOmoProvider defaults", () => {
     expect([...connection.capabilities].sort()).toEqual([...LEGACY_CAPABILITIES].sort());
     await connection.close();
   });
+
+  it("offers session.metrics for the session footer", async () => {
+    const connection = await createOmoProvider().connect({ versions: [1], capabilities: ["session.metrics"] });
+    expect(connection.capabilities).toContain("session.metrics");
+    await connection.close();
+  });
 });
 
 describe("createOmoProvider variant", () => {

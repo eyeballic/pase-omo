@@ -864,6 +864,9 @@ function harness(options: { secrets?: readonly string[]; call?: (command: string
     pendingUserEchoes: [],
     pendingTodoItems: undefined,
     todoCardReady: undefined,
+    turnSteps: [],
+    turnToolStarts: new Map<string, number>(),
+    turnToolRuns: [],
     state: {},
     config: { cwd: "/tmp" },
     proc: {
