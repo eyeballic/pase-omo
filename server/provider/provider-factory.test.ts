@@ -97,6 +97,22 @@ describe("createOmoProvider variant", () => {
     expect(mcp).not.toBe(legacy);
   });
 
+  it("declares the installation contract on both variants", () => {
+    for (const provider of [
+      createOmoProvider(),
+      createOmoProvider({
+        id: OMO_MCP_PROVIDER_ID,
+        label: OMO_MCP_PROVIDER_LABEL,
+        capabilities: LEGACY_CAPABILITIES,
+        features: { mcpInjection: true },
+      }),
+    ]) {
+      expect(typeof provider.installation?.inspect).toBe("function");
+      expect(typeof provider.installation?.checkForUpdates).toBe("function");
+      expect(typeof provider.installation?.update).toBe("function");
+    }
+  });
+
   it("drops a capability the daemon offers but the provider does not support", async () => {
     const connection = await createOmoProvider().connect({
       versions: [1],

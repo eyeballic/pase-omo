@@ -10,6 +10,7 @@ import {
 } from "@getpaseo/plugin/server/provider";
 import { PROVIDER_ID, PROVIDER_LABEL } from "../../shared/ids.js";
 import { type OmoLaunch, modelConfigFingerprint, resolveOmoLaunch } from "./omo-cli.js";
+import { createOmoInstallation } from "./installation.js";
 import { OmoProcess } from "./omo-process.js";
 import {
   allThinkingOptions,
@@ -148,6 +149,7 @@ export function createOmoProvider(options: OmoProviderOptions = {}): ProviderReg
     label: options.label ?? PROVIDER_LABEL,
     description: options.description ?? "OmO (oh-my-openagent) running as a native Paseo agent",
     icon: "icon.svg",
+    installation: createOmoInstallation(),
     // The launch path alone is not a catalog identity: adding a model to OmO's
     // own config changes the answer the CLI gives without changing how the CLI
     // is invoked. Folding in the model config's fingerprint makes the key move
