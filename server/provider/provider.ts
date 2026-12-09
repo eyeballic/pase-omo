@@ -8,7 +8,7 @@ import {
   type ProviderRegistration,
   type ProviderSessionSummary,
 } from "@getpaseo/plugin/server/provider";
-import { PROVIDER_ID, PROVIDER_LABEL } from "../../shared/ids.js";
+import { OMO_MCP_PROVIDER_ID, OMO_MCP_PROVIDER_LABEL } from "../../shared/ids.js";
 import { type OmoLaunch, modelConfigFingerprint, resolveOmoLaunch } from "./omo-cli.js";
 import { createOmoInstallation } from "./installation.js";
 import { OmoProcess } from "./omo-process.js";
@@ -125,29 +125,11 @@ async function probeCatalog(
   }
 }
 
-/** Knobs a provider variant can turn on without changing the shared factory. */
-export interface OmoProviderFeatures {
-  /** Inject the session's `mcpServers` through a per-session MCP extension. */
-  mcpInjection?: boolean;
-}
-
-/** Overrides for one registered provider variant; every field defaults to `omo`. */
-export interface OmoProviderOptions {
-  id?: string;
-  label?: string;
-  description?: string;
-  capabilities?: readonly string[];
-  features?: OmoProviderFeatures;
-}
-
-export function createOmoProvider(options: OmoProviderOptions = {}): ProviderRegistration {
-  const id = options.id ?? PROVIDER_ID;
-  const capabilities = options.capabilities ?? CAPABILITIES;
-  const features = options.features ?? { mcpInjection: false };
+export function createOmoProvider(): ProviderRegistration {
   return {
-    id,
-    label: options.label ?? PROVIDER_LABEL,
-    description: options.description ?? "OmO (oh-my-openagent) running as a native Paseo agent",
+    id: OMO_MCP_PROVIDER_ID,
+    label: OMO_MCP_PROVIDER_LABEL,
+    description: "OmO (oh-my-openagent) running as a native Paseo agent",
     icon: "icon.svg",
     installation: createOmoInstallation(),
     // The launch path alone is not a catalog identity: adding a model to OmO's
@@ -155,24 +137,24 @@ export function createOmoProvider(options: OmoProviderOptions = {}): ProviderReg
     // is invoked. Folding in the model config's fingerprint makes the key move
     // when the models do, which is what makes the daemon re-ask instead of
     // reusing a catalog that no longer matches omo.json / models.json. The id
-    // prefix keeps `omo` and `omo-mcp` catalogs from sharing one cache entry.
+    // prefix keeps the key from colliding with another plugin's provider.
     async getCatalogCacheKey() {
       try {
         const launch = resolveOmoLaunch();
         const fingerprint = await modelConfigFingerprint();
-        return `${id}|${launch.command}|${launch.base.join(" ")}|${fingerprint}`;
+        return `${OMO_MCP_PROVIDER_ID}|${launch.command}|${launch.base.join(" ")}|${fingerprint}`;
       } catch {
         return undefined;
       }
     },
     async connect(request) {
       if (!request.versions.includes(1)) throw new Error("Provider protocol version 1 is required");
-      return createOmoConnection(negotiateProviderCapabilities(request.capabilities, capabilities), features);
+      return createOmoConnection(negotiateProviderCapabilities(request.capabilities, CAPABILITIES));
     },
   };
 }
 
-function createOmoConnection(capabilities: readonly string[], features: OmoProviderFeatures): ProviderConnection {
+function createOmoConnection(capabilities: readonly string[]): ProviderConnection {
   const listeners = new Set<(event: ProviderEvent) => void>();
   const sessions = new Map<string, OmoSession>();
   /** The scope each live session was opened under, for its own configure calls. */
@@ -298,7 +280,7 @@ function createOmoConnection(capabilities: readonly string[], features: OmoProvi
     const notices: ProviderNotice[] = [];
     let mcpExtension: McpExtensionFile | undefined;
     let mcpSecrets: string[] = [];
-    if (features.mcpInjection !== false && Object.keys(config.mcpServers).length > 0) {
+    if (Object.keys(config.mcpServers).length > 0) {
       // `${VAR}` resolves against the session's own environment, as OmO expands
       // nothing in an extension declaration.
       const mapping = mapMcpServers(config.mcpServers, { ...process.env, ...config.env } as Record<string, string>);
@@ -343,7 +325,6 @@ function createOmoConnection(capabilities: readonly string[], features: OmoProvi
       launch,
       config,
       capabilities,
-      features,
       ...(sessionFile ? { sessionFile } : {}),
       ...(mcpExtension ? { mcpExtension } : {}),
       ...(mcpSecrets.length > 0 ? { mcpSecrets } : {}),

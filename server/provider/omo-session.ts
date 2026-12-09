@@ -18,7 +18,6 @@ import type {
   ProviderUsage,
 } from "@getpaseo/plugin/server/provider";
 import type { ApprovalResponse, PendingApprovalRequest } from "../../shared/approval.js";
-import type { OmoProviderFeatures } from "./provider.js";
 import { omoSessionRegistry } from "./session-registry.js";
 import type { OmoLaunch } from "./omo-cli.js";
 import { createMcpExtensionFile, type McpExtensionFile, mapMcpServers, redactMcpSecrets } from "./mcp-injection.js";
@@ -426,8 +425,6 @@ export interface OmoSessionOptions {
   config: ProviderSessionConfig;
   /** Negotiated connection capabilities, echoed back on `session.opened`. */
   capabilities: readonly string[];
-  /** Provider-variant switches; the MCP extension only exists for one variant. */
-  features?: OmoProviderFeatures;
   sessionFile?: string;
   /** This session's own MCP extension file, cleaned up when the session closes. */
   mcpExtension?: McpExtensionFile;
@@ -487,12 +484,10 @@ function bundleBesideTsPath(tsPath: string): string {
 /**
  * Paseo homes to look for the installed plugin in, most specific first.
  *
- * `PASEO_HOME` is the daemon's own home when it sets one. It normally sets
- * neither, so the variant flag is the discriminator: only the MCP-style variant
- * runs with `PASEO_OMO_MCP_PROVIDER=on`, and that flag is set on the dev daemon
- * for E2E work (home `~/.paseo-dev`) and never on production (`~/.paseo`).
- * Trying the dev home first under the flag keeps a probe from answering for
- * production while a dev daemon is what is running.
+ * An explicit `PASEO_HOME` wins. Without one, the old
+ * `PASEO_OMO_MCP_PROVIDER=on` value remains a fallback hint that tries
+ * `~/.paseo-dev` before `~/.paseo`; both homes are still tried when it is
+ * unset.
  */
 export function workersHomeCandidates(
   env: Readonly<Record<string, string | undefined>> = process.env,

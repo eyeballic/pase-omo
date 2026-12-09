@@ -3,26 +3,13 @@
 /** Plugin id, must match paseo-plugin.json. */
 export const PLUGIN_ID = "omo";
 
-
 /**
  * Provider id contributed by this plugin.
  *
- * This is `omo`, not a suffixed variant, so the agents Paseo lists are exactly
- * OmO's own agents and every surface that matches on the OmO provider (`workers`,
- * the DAG pill, agent profiles saved before this rename) agrees on one id.
- * `omo` is neither a Paseo builtin provider id nor an id configured under
- * `agents.providers` in config.json, which is the pair of collisions the daemon
- * rejects a plugin for.
- */
-export const PROVIDER_ID = "omo";
-
-export const PROVIDER_LABEL = "OmO";
-
-/**
- * Provider id for the MCP-style variant: the same `omo --mode rpc` bridge as
- * `PROVIDER_ID`, plus a session-scoped MCP extension file that declares the
- * agent's Paseo MCP servers. It sits behind `PASEO_OMO_MCP_PROVIDER` so the
- * injected tools can be rolled back without touching saved sessions.
+ * `omo-mcp` is the only provider this plugin registers: the `omo --mode rpc`
+ * bridge plus a session-scoped MCP extension file that declares the agent's
+ * Paseo MCP servers. The legacy `omo` provider id is no longer selectable, but
+ * records and worker routes that still carry it stay readable.
  */
 export const OMO_MCP_PROVIDER_ID = "omo-mcp";
 

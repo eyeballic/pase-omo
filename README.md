@@ -166,6 +166,10 @@ paseo plugin logs omo        # recent plugin log
 The plugin registers under the runtime id **`omo`**. Pass `--id` at install
 time if that id is taken on your daemon.
 
+The daemon gets one agent provider from the plugin: **`omo-mcp`** (labelled
+`OmO (MCP)`). The legacy `omo` provider id is no longer registered; sessions
+and worker records that still carry it remain readable.
+
 After updating, restart Paseo fully (quit it from the tray) so both the app and
 the daemon pick up the new code.
 

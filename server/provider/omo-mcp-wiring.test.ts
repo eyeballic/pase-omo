@@ -227,8 +227,8 @@ function nextEvent(connection: ProviderConnection, matches: (event: ProviderEven
   });
 }
 
-async function connect(features: { mcpInjection?: boolean } = { mcpInjection: true }) {
-  const connection = await createOmoProvider({ features }).connect({ versions: [1], capabilities: [] });
+async function connect() {
+  const connection = await createOmoProvider().connect({ versions: [1], capabilities: [] });
   cleanups.push(() => connection.close());
   const events: ProviderEvent[] = [];
   connection.onEvent((event) => events.push(event));
@@ -565,17 +565,6 @@ describe("session lifetime", () => {
 
     await expect(stat(file)).rejects.toMatchObject({ code: "ENOENT" });
     expect(harnessState.processes.filter((proc) => !proc.options.args.includes("--no-session")).every((proc) => proc.stopped)).toBe(true);
-  });
-
-  it("keeps the legacy provider free of MCP injection unless its feature is on", async () => {
-    const { connection } = await connect({ mcpInjection: false });
-    await openSession(connection, {
-      sessionId: "legacy-open",
-      config: { mcpServers: { probe: { type: "http", url: "http://127.0.0.1:9/mcp" } } },
-    });
-
-    const args = sessionProcess().options.args;
-    expect(extensionArgs(args)).toEqual([workersExtensionPath()]);
   });
 });
 

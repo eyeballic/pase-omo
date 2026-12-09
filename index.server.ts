@@ -19,7 +19,6 @@ import { registerWorkerHandlers } from "./server/workers/workers.js";
 import { getSnapshotRpc, listProjectsRpc, listSessionsRpc } from "./shared/dag.js";
 import { locateDagRpc } from "./shared/navigate.js";
 import { activeRunsRpc, agentDagSnapshotRpc } from "./shared/row.js";
-import { OMO_MCP_PROVIDER_ID, OMO_MCP_PROVIDER_LABEL } from "./shared/ids.js";
 
 /**
  * Paseo 0.8.0 closes a provider connection while it is also tearing this
@@ -55,24 +54,12 @@ export default function contribute(server: PluginServerContext): PluginCleanup {
   const releaseIpcObserver = observeIpcTeardown();
   const publisher = createPublisher();
 
-  // The bundled `omo` provider owns live OmO sessions and is what a legacy chat
-  // runs on. A daemon can opt out of it (PASEO_OMO_PROVIDER=off) while keeping
-  // every RPC and hook below: those surfaces also serve Pi sessions, which the
-  // host provider owns.
-  if (process.env.PASEO_OMO_PROVIDER !== "off") server.registerProvider(createOmoProvider());
-
-  // The MCP-style variant is a separate provider built on the same factory. It
-  // is opt-in only: unset or any value other than "on" leaves it unregistered,
-  // so a daemon never gains a second `omo-mcp` provider by default.
-  if (process.env.PASEO_OMO_MCP_PROVIDER === "on") {
-    server.registerProvider(
-      createOmoProvider({
-        id: OMO_MCP_PROVIDER_ID,
-        label: OMO_MCP_PROVIDER_LABEL,
-        features: { mcpInjection: true },
-      }),
-    );
-  }
+  // One agent provider, registered unconditionally: the MCP-style OmO bridge
+  // opens `omo --mode rpc` with a session-scoped extension file that declares
+  // the agent's Paseo MCP servers. The legacy `omo` provider id is no longer a
+  // selectable provider; records and worker routes that still carry it stay
+  // readable through the capability table and worker routing.
+  server.registerProvider(createOmoProvider());
 
   server.handle(listSessionsRpc, listSessions);
   server.handle(getSnapshotRpc, getSnapshot);

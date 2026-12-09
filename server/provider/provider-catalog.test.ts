@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ProviderConnection, ProviderEvent } from "@getpaseo/plugin/server/provider";
 
-import { PROVIDER_ID } from "../../shared/ids.js";
+import { OMO_MCP_PROVIDER_ID } from "../../shared/ids.js";
 
 /**
  * These tests drive OmO's real config directory rather than a mocked CLI, so a
@@ -308,12 +308,12 @@ describe("OmO catalog default", () => {
 });
 
 describe("OmO provider identity", () => {
-  it("registers as omo so every OmO-matching surface agrees", async () => {
+  it("registers as omo-mcp, the plugin's only provider id", async () => {
     const { createOmoProvider } = await import("./provider.js");
-    // The client filters agents on `provider === "omo"` and the DAG pill on a
-    // substring match, so a suffixed id would hide this provider's agents.
-    expect(PROVIDER_ID).toBe("omo");
-    expect(createOmoProvider().id).toBe("omo");
+    // Client surfaces resolve OmO agents through the capability table, so the
+    // provider id stays a single registered value rather than a suffix guess.
+    expect(OMO_MCP_PROVIDER_ID).toBe("omo-mcp");
+    expect(createOmoProvider().id).toBe("omo-mcp");
   });
 });
 

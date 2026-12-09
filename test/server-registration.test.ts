@@ -53,17 +53,8 @@ describe("unified server registrations", () => {
   it("registers the OmO provider exactly once", () => {
     const { ctx, rec } = recordingServer();
     contribute(ctx as never);
+    expect(rec.providerIds).toEqual(["omo-mcp"]);
     expect(rec.providers).toBe(1);
-  });
-
-  it("leaves every RPC and hook registered when the OmO provider is off", () => {
-    vi.stubEnv("PASEO_OMO_PROVIDER", "off");
-    const { ctx, rec } = recordingServer();
-    contribute(ctx as never);
-
-    expect(rec.providers).toBe(0);
-    expect([...rec.handlers].sort()).toEqual(RPC_NAMES);
-    expect([...rec.events].sort()).toEqual(["agent.turn_ended", "agent.turn_started"]);
   });
 
   it("ships the provider icon asset it registers", () => {
@@ -108,41 +99,31 @@ describe("unified server registrations", () => {
 });
 
 /**
- * The `omo-mcp` variant is a second provider gated behind its own env var and
- * defaults off. These cases pin the exact registration set for each env pair so
- * a daemon never gains `omo-mcp` by accident.
+ * `omo-mcp` is the plugin's only provider and is registered unconditionally;
+ * no env var may add a second provider or hide it.
  */
-describe("omo-mcp provider gate", () => {
-  it("registers both providers when PASEO_OMO_MCP_PROVIDER is on", () => {
-    vi.stubEnv("PASEO_OMO_PROVIDER", undefined);
-    vi.stubEnv("PASEO_OMO_MCP_PROVIDER", "on");
-    const { ctx, rec } = recordingServer();
-    contribute(ctx as never);
-    expect(rec.providerIds).toEqual(["omo", "omo-mcp"]);
-    expect(rec.providers).toBe(2);
-  });
-
-  it("omits omo-mcp when the env is unset", () => {
+describe("omo-mcp provider registration", () => {
+  it("registers omo-mcp when no provider env is set", () => {
     vi.stubEnv("PASEO_OMO_PROVIDER", undefined);
     vi.stubEnv("PASEO_OMO_MCP_PROVIDER", undefined);
     const { ctx, rec } = recordingServer();
     contribute(ctx as never);
-    expect(rec.providerIds).toEqual(["omo"]);
+    expect(rec.providerIds).toEqual(["omo-mcp"]);
     expect(rec.providers).toBe(1);
   });
 
-  it("omits omo-mcp when the env is off", () => {
+  it("never registers the legacy omo provider id", () => {
     vi.stubEnv("PASEO_OMO_PROVIDER", undefined);
-    vi.stubEnv("PASEO_OMO_MCP_PROVIDER", "off");
+    vi.stubEnv("PASEO_OMO_MCP_PROVIDER", "on");
     const { ctx, rec } = recordingServer();
     contribute(ctx as never);
-    expect(rec.providerIds).toEqual(["omo"]);
-    expect(rec.providerIds).not.toContain("omo-mcp");
+    expect(rec.providerIds).not.toContain("omo");
+    expect(rec.providerIds).toEqual(["omo-mcp"]);
   });
 
-  it("still registers omo-mcp when the legacy provider is off", () => {
+  it("keeps omo-mcp registered when the legacy provider env is off", () => {
     vi.stubEnv("PASEO_OMO_PROVIDER", "off");
-    vi.stubEnv("PASEO_OMO_MCP_PROVIDER", "on");
+    vi.stubEnv("PASEO_OMO_MCP_PROVIDER", undefined);
     const { ctx, rec } = recordingServer();
     contribute(ctx as never);
     expect(rec.providerIds).toEqual(["omo-mcp"]);
