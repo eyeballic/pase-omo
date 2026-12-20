@@ -6,6 +6,7 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 // This process env reaches the catalog probe and every session the provider spawns.
 process.env.DO_NOT_TRACK ??= "1";
 
+import { registerAgentProfileHook } from "./server/agent-profile.js";
 import { activeRuns } from "./server/chat/active.js";
 import { agentDagSnapshot, createPublisher } from "./server/chat/publisher.js";
 import { getSnapshot, listSessions, locateDag } from "./server/dag/dag.js";
@@ -87,6 +88,8 @@ export default function contribute(server: PluginServerContext): PluginCleanup {
   // releases that handle below instead of wiring the four handlers by hand.
   const releaseWorkers = registerWorkerHandlers(server);
 
+  const releaseAgentProfile = registerAgentProfileHook(server);
+
   const offTurnStarted = server.on("agent.turn_started", (event, context) =>
     publisher.onTurnStarted(event.agent, context),
   );
@@ -103,6 +106,7 @@ export default function contribute(server: PluginServerContext): PluginCleanup {
     offTurnEnded();
     releaseApprovals();
     releaseUpdate();
+    releaseAgentProfile();
     publisher.dispose();
     await releaseWorkers();
     releaseIpcObserver();

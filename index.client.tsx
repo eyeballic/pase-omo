@@ -4,6 +4,7 @@ import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { ApprovalPanel } from "./client/approval-panel.js";
 import { setDagNavigationHost } from "./client/dag-navigation.js";
 import { contributeDagPill } from "./client/dag-pill.js";
+import { contributeProfilePill } from "./client/profile-pill.js";
 import { FoldersPanel } from "./client/folders-panel.js";
 import { DagGlobalSurface, DagPanel } from "./client/dag.js";
 import { DagRunRow } from "./client/dag-row.js";
@@ -141,6 +142,7 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
       Component: DagRunRow,
     }),
     contributeDagPill(client),
+    contributeProfilePill(client),
     contributeUpdateButton(client),
     contributeTodoClient(client),
     contributeSubagentCard(client),
