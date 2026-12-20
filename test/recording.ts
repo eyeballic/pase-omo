@@ -102,6 +102,7 @@ export type ServerRecording = {
   providerIds: string[];
   events: string[];
   befores: string[];
+  hooks: string[];
   settings: number;
   released: number;
   /** Subscription keys whose release has not been called. Empty == nothing leaked. */
@@ -110,7 +111,7 @@ export type ServerRecording = {
 
 export function recordingServer() {
   const rec: ServerRecording = {
-    handlers: [], providers: 0, providerIds: [], events: [], befores: [], settings: 0, released: 0,
+    handlers: [], providers: 0, providerIds: [], events: [], befores: [], hooks: [], settings: 0, released: 0,
     outstanding: new Set<string>(),
   };
   // Per-subscription idempotent release, for the same reason as the client side.
@@ -130,6 +131,7 @@ export function recordingServer() {
     registerSettings() { rec.settings += 1; },
     on(event: string) { rec.events.push(event); return release(`on:${event}`); },
     before(event: string) { rec.befores.push(event); return release(`before:${event}`); },
+    addHook(name: string, _handler: unknown) { rec.hooks.push(name); return release(`hook:${name}`); },
   };
   return { ctx, rec };
 }

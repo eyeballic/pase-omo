@@ -73,6 +73,12 @@ describe("unified server registrations", () => {
     expect([...rec.events].sort()).toEqual(["agent.turn_ended", "agent.turn_started"]);
   });
 
+  it("hooks agent creation to tag sessions that started from an agent profile", () => {
+    const { ctx, rec } = recordingServer();
+    contribute(ctx as never);
+    expect(rec.hooks).toEqual(["agent.create.before"]);
+  });
+
   it("disposes the worker manager on cleanup", async () => {
     // The four worker RPCs are the only owners of the lazily created
     // WorkerManager; if the merged entry drops its disposal the manager keeps
@@ -91,7 +97,7 @@ describe("unified server registrations", () => {
   it("releases its lifecycle subscriptions on cleanup", () => {
     const { ctx, rec } = recordingServer();
     const cleanup = contribute(ctx as never);
-    expect(rec.outstanding.size).toBe(rec.events.length);
+    expect(rec.outstanding.size).toBe(rec.events.length + rec.hooks.length);
     cleanup();
     // Identity, not a count, for the same reason as the client entry.
     expect([...rec.outstanding]).toEqual([]);
