@@ -252,7 +252,7 @@ function createOmoConnection(capabilities: readonly string[]): ProviderConnectio
   }
 
   async function handleOpen(input: Extract<ProviderInput, { type: "session.open" }>): Promise<void> {
-    const launch = resolveOmoLaunch(input.config.env);
+    const launch = resolveOmoLaunch({ ...process.env, ...input.config.env });
     let config = input.config;
     try {
       // Probed under the session's own scope, so the catalog is the one OmO

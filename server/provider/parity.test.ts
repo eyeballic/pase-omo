@@ -19,6 +19,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 const harness = vi.hoisted(() => ({
   processes: [] as Array<{
     options: {
+      launch: { command: string; base: string[]; origin: string };
       args: string[];
       cwd: string;
       env: Record<string, string>;
@@ -42,6 +43,7 @@ vi.mock("./omo-process.js", () => {
     stopped = false;
     readonly whenExited = Promise.resolve();
     readonly options: {
+      launch: { command: string; base: string[]; origin: string };
       args: string[];
       cwd: string;
       env: Record<string, string>;
@@ -413,4 +415,34 @@ it("e: configState keeps model/thinking/mode and exposes autoCompactionEnabled o
   expect(missingConfig.settings?.some((setting) => setting.id === "autoCompactionEnabled" && "value" in setting)).toBe(
     false,
   );
+});
+
+it("f: session open inherits PASEO_OMO_COMMAND from the daemon environment", async () => {
+  process.env.PASEO_OMO_COMMAND = JSON.stringify([
+    join(agentDir, "omo-daemon-stub"),
+    "--omo-senpi-memory-disabled=true",
+  ]);
+  const { connection } = await connect();
+  await openSession(connection, { sessionId: "s-daemon-env" });
+
+  const proc = sessionProcess();
+  expect(proc.options.launch.command).toBe(join(agentDir, "omo-daemon-stub"));
+  expect(proc.options.launch.base).toEqual(["--omo-senpi-memory-disabled=true"]);
+});
+
+it("g: session config.env PASEO_OMO_COMMAND takes precedence over the daemon environment", async () => {
+  process.env.PASEO_OMO_COMMAND = JSON.stringify([join(agentDir, "omo-daemon-stub"), "--daemon-flag"]);
+  const { connection } = await connect();
+  await openSession(connection, {
+    sessionId: "s-session-env",
+    config: {
+      env: {
+        PASEO_OMO_COMMAND: JSON.stringify([join(agentDir, "omo-session-stub"), "--session-flag"]),
+      },
+    },
+  });
+
+  const proc = sessionProcess();
+  expect(proc.options.launch.command).toBe(join(agentDir, "omo-session-stub"));
+  expect(proc.options.launch.base).toEqual(["--session-flag"]);
 });
