@@ -84,9 +84,13 @@ test("a submitted prompt gains OmO's entry id once its entry is appended", () =>
   const { session, events } = harness();
   session.prompt("client-1", "First question", [], false);
 
-  expect(userEntries(timeline(events))).toEqual([
-    { type: "user_message", id: "user-1", text: "First question", clientMessageId: "client-1" },
-  ]);
+  const [row] = userEntries(timeline(events));
+  expect(row).toEqual({
+    type: "user_message",
+    id: expect.stringMatching(/^user-[0-9a-f]{8}-1$/),
+    text: "First question",
+    clientMessageId: "client-1",
+  });
 
   session["handleEntryAppended"](appendUserEntry("entry-1", "First question"));
 
@@ -94,7 +98,7 @@ test("a submitted prompt gains OmO's entry id once its entry is appended", () =>
     type: "user_message",
     // A fresh id: the daemon drops a repeated snapshot under the original id
     // before it can reconcile it with the submitted prompt.
-    id: "user-1-entry",
+    id: `${typeof row?.id === "string" ? row.id : ""}-entry`,
     text: "First question",
     clientMessageId: "client-1",
     messageId: "entry-1",
@@ -150,7 +154,7 @@ test("revert moves OmO's leaf to the parent of the target entry and releases the
     data: { outcome: "navigated", leafId: "before-entry-1" },
   }));
   const { session } = harness({ request });
-  session["activeTurnId"] = "turn-1";
+  session["activeTurnId"] = "turn-0123abcd-1";
 
   await session.revert("entry-1");
 

@@ -445,6 +445,9 @@ function createOmoConnection(capabilities: readonly string[]): ProviderConnectio
         // Awaiting is what makes the temp extension stay until the child that
         // reads it is gone, and what lets a caller rely on its removal.
         await session?.close();
+        if (session && !(await session.waitForProcessExit())) {
+          log(`session ${input.sessionId} OmO child still running after close grace`);
+        }
         emit({ type: "session.closed", sessionId: input.sessionId });
         emit({ type: "request.completed", requestId: input.requestId });
         return;

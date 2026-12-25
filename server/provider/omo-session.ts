@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
@@ -53,6 +54,8 @@ const MCP_CONNECT_POLL_MS = 250;
  * where the process is already unreachable.
  */
 const PROCESS_EXIT_GRACE_MS = 5_000;
+// Paseo times out a reload's session.close reply after 3 s; stop() sends SIGTERM after 1.5 s.
+export const CLOSE_EXIT_WAIT_MS = 2_500;
 
 /**
  * How often the task records on disk are re-read.
@@ -71,12 +74,12 @@ const TASK_POLL_IDLE_MS = 15_000;
  */
 const USER_ECHO_LIMIT = 16;
 
-function withTimeout(promise: Promise<void>, ms: number): Promise<void> {
-  return new Promise<void>((resolve) => {
-    const timer = setTimeout(resolve, ms);
+function withTimeout(promise: Promise<void>, ms: number): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    const timer = setTimeout(() => resolve(false), ms);
     void promise.then(() => {
       clearTimeout(timer);
-      resolve();
+      resolve(true);
     });
   });
 }
@@ -708,6 +711,8 @@ export class OmoSession {
 
   private turnSeq = 0;
   private messageSeq = 0;
+  /** Random tag that keeps generated ids distinct from an earlier instance on the same session file. */
+  private instanceTag: string | undefined;
   /** True once this conversation carries any visible user or assistant message. */
   private hasMessages = false;
   /** How many `/compact`/`/autocompact` invocations this session has run. */
@@ -952,6 +957,12 @@ export class OmoSession {
   ): void {
     this.hasMessages = true;
     for (const item of visibleTimelineItems(role, id, text, extra)) this.item(item);
+  }
+
+  /** Random tag that keeps ids this instance generates distinct from an earlier one on the same session. */
+  private get idPrefix(): string {
+    if (this.instanceTag === undefined) this.instanceTag = randomBytes(4).toString("hex");
+    return this.instanceTag;
   }
 
   /**
@@ -1418,7 +1429,7 @@ export class OmoSession {
     }
 
     this.turnSeq += 1;
-    const turnId = `turn-${this.turnSeq}`;
+    const turnId = `turn-${this.idPrefix}-${this.turnSeq}`;
     // The UI's hidden manual-continue submission is a lone dot with no images.
     // OmO turns it into its own hidden `manual-continue` entry and starts a
     // continuation run, so the prompt still goes out; only the user row it would
@@ -1426,7 +1437,7 @@ export class OmoSession {
     const manualContinue = text.trim() === "." && images.length === 0 && this.hasMessages;
     this.activeTurnId = turnId;
     this.beginTurnTracking();
-    if (!manualContinue) this.publishUserPrompt(`user-${this.turnSeq}`, clientMessageId, text);
+    if (!manualContinue) this.publishUserPrompt(`user-${this.idPrefix}-${this.turnSeq}`, clientMessageId, text);
     this.emit({ type: "session.prompt_result", sessionId: this.sessionId, clientMessageId, result: { type: "turn", turnId } });
     this.emit({ type: "session.turn", sessionId: this.sessionId, turnId, state: "started" });
     void this.proc
@@ -1639,6 +1650,14 @@ export class OmoSession {
 
     this.proc.stop();
     await withTimeout(this.proc.whenExited, PROCESS_EXIT_GRACE_MS);
+  }
+
+  /**
+   * Wait, bounded, for the child to exit after `close()` stopped it; false means the grace ran out.
+   * `close()` itself stays fast for plugin teardown, so callers that must see the session file released wait here.
+   */
+  async waitForProcessExit(ms = CLOSE_EXIT_WAIT_MS): Promise<boolean> {
+    return withTimeout(this.proc.whenExited, ms);
   }
 
   /**
@@ -1868,7 +1887,7 @@ export class OmoSession {
       case "agent_start":
         if (!this.activeTurnId) {
           this.turnSeq += 1;
-          this.activeTurnId = `turn-${this.turnSeq}`;
+          this.activeTurnId = `turn-${this.idPrefix}-${this.turnSeq}`;
           this.beginTurnTracking();
           this.emit({ type: "session.turn", sessionId: this.sessionId, turnId: this.activeTurnId, state: "started" });
         }
@@ -1940,7 +1959,7 @@ export class OmoSession {
       case "continuation_error":
         this.item({
           type: "error",
-          id: `continuation-${this.turnSeq}-${this.messageSeq}`,
+          id: `continuation-${this.idPrefix}-${this.turnSeq}-${this.messageSeq}`,
           message: typeof event.errorMessage === "string" ? event.errorMessage : "OmO continuation error",
         });
         return;
@@ -2083,7 +2102,7 @@ export class OmoSession {
   }
 
   private streamItemId(kind: "assistant" | "reasoning", contentIndex: number): string {
-    return `${kind}-${this.turnSeq}-${this.messageSeq}-${contentIndex}`;
+    return `${kind}-${this.idPrefix}-${this.turnSeq}-${this.messageSeq}-${contentIndex}`;
   }
 
   private handleStream(raw: unknown): void {
@@ -2127,7 +2146,7 @@ export class OmoSession {
       }
       case "error": {
         const message = messageText((event.error as Json | undefined)?.content) ?? "OmO stream error";
-        this.item({ type: "error", id: `stream-error-${this.turnSeq}-${this.messageSeq}`, message });
+        this.item({ type: "error", id: `stream-error-${this.idPrefix}-${this.turnSeq}-${this.messageSeq}`, message });
         return;
       }
       default:

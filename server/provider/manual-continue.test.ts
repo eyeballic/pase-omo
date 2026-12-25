@@ -81,7 +81,7 @@ test("a dot in an empty session is an ordinary message", () => {
 
   session.prompt("c1", ".", [], false);
 
-  expect(userRows(events)).toEqual([{ id: "user-1", text: "." }]);
+  expect(userRows(events)).toEqual([{ id: expect.stringMatching(/^user-[0-9a-f]{8}-1$/), text: "." }]);
 });
 
 test("a dot that carries an image is an ordinary message", () => {
@@ -90,7 +90,7 @@ test("a dot that carries an image is an ordinary message", () => {
 
   session.prompt("c1", ".", [{ data: "aGk=", mimeType: "image/png" }], false);
 
-  expect(userRows(events)).toEqual([{ id: "user-1", text: "." }]);
+  expect(userRows(events)).toEqual([{ id: expect.stringMatching(/^user-[0-9a-f]{8}-1$/), text: "." }]);
   expect(call).toHaveBeenCalledWith("prompt", { message: ".", images: [{ data: "aGk=", mimeType: "image/png" }] }, 86_400_000);
 });
 
@@ -100,7 +100,7 @@ test("a non-dot prompt still publishes its user row on a session with messages",
 
   session.prompt("c1", "hello", [], false);
 
-  expect(userRows(events)).toEqual([{ id: "user-1", text: "hello" }]);
+  expect(userRows(events)).toEqual([{ id: expect.stringMatching(/^user-[0-9a-f]{8}-1$/), text: "hello" }]);
 });
 
 test("replay marks a replayed conversation as having messages", async () => {

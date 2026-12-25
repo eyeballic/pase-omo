@@ -33,6 +33,10 @@ const harnessState = vi.hoisted(() => ({
   surface: undefined as undefined | ((processIndex: number, callIndex: number) => unknown),
   /** How many `get_loaded_surfaces` reads each fake child answered. */
   surfaceCalls: [] as number[],
+  /** When true, the next fake child exposes a `whenExited` promise the test resolves. */
+  holdExit: false,
+  /** Resolver for the held `whenExited`, set when a child is constructed with `holdExit`. */
+  releaseExit: undefined as undefined | (() => void),
 }));
 
 vi.mock("./omo-process.js", async () => {
@@ -64,7 +68,7 @@ vi.mock("./omo-process.js", async () => {
     readonly processIndex: number;
     started = false;
     stopped = false;
-    readonly whenExited = Promise.resolve();
+    readonly whenExited: Promise<void>;
     readonly options: {
       args: string[];
       cwd: string;
@@ -78,6 +82,11 @@ vi.mock("./omo-process.js", async () => {
       this.processIndex = harnessState.processes.length;
       harnessState.processes.push(this);
       harnessState.surfaceCalls.push(0);
+      this.whenExited = harnessState.holdExit
+        ? new Promise<void>((resolve) => {
+            harnessState.releaseExit = resolve;
+          })
+        : Promise.resolve();
     }
 
     private loadedSurfaces(): unknown {
@@ -113,6 +122,7 @@ vi.mock("./omo-process.js", async () => {
       if (command === "get_messages") return { messages: [] };
       if (command === "get_entries") return { entries: [] };
       if (command === "get_loaded_surfaces") return this.loadedSurfaces();
+      if (command === "prompt") return { disposition: "started" };
       throw new Error(`unexpected OmO command: ${command}`);
     }
   }
@@ -120,7 +130,7 @@ vi.mock("./omo-process.js", async () => {
 });
 
 import { createMcpExtensionFile, mapMcpServers } from "./mcp-injection.js";
-import { OmoSession, type OmoSessionOptions, MCP_CONNECT_TIMEOUT_MS, runtimeFailureMessage, selectWorkersExtension, workersExtensionPath } from "./omo-session.js";
+import { OmoSession, type OmoSessionOptions, CLOSE_EXIT_WAIT_MS, MCP_CONNECT_TIMEOUT_MS, runtimeFailureMessage, selectWorkersExtension, workersExtensionPath } from "./omo-session.js";
 import { createOmoProvider } from "./provider.js";
 
 let agentDir: string;
@@ -135,6 +145,8 @@ beforeEach(async () => {
   harnessState.state = {};
   harnessState.surface = undefined;
   harnessState.surfaceCalls.length = 0;
+  harnessState.holdExit = false;
+  harnessState.releaseExit = undefined;
   // Each connection sweeps its temp root for stale extension directories. A
   // private root keeps that sweep away from anyone else's machine-wide temp
   // state, including another test's fixtures.
@@ -253,6 +265,12 @@ async function openSession(
 
 function timeline(events: readonly ProviderEvent[]) {
   return events.filter((event): event is Extract<ProviderEvent, { type: "timeline.item" }> => event.type === "timeline.item");
+}
+
+function startedTurnIds(events: readonly ProviderEvent[]): string[] {
+  return events.flatMap((event) =>
+    event.type === "session.turn" && event.state === "started" ? [event.turnId] : [],
+  );
 }
 
 function notices(events: readonly ProviderEvent[]) {
@@ -565,6 +583,74 @@ describe("session lifetime", () => {
 
     await expect(stat(file)).rejects.toMatchObject({ code: "ENOENT" });
     expect(harnessState.processes.filter((proc) => !proc.options.args.includes("--no-session")).every((proc) => proc.stopped)).toBe(true);
+  });
+
+  it("gives a reopened session distinct turn ids instead of restarting at turn-1", async () => {
+    const sessionFile = join(agentDir, "sessions", "reopened.jsonl");
+    harnessState.state = { sessionFile };
+
+    const first = directSession();
+    await first.session.open("open-first", "skip");
+    first.session.prompt("client-1", "first", [], false);
+    await first.session.close();
+
+    const second = directSession();
+    await second.session.open("open-second", "skip");
+    second.session.prompt("client-2", "second", [], false);
+
+    const [firstTurnId] = startedTurnIds(first.events);
+    const [secondTurnId] = startedTurnIds(second.events);
+    const firstPrompt = first.events.find(
+      (event): event is Extract<ProviderEvent, { type: "session.prompt_result" }> => event.type === "session.prompt_result",
+    );
+    const firstUser = first.events.find(
+      (event): event is Extract<ProviderEvent, { type: "timeline.item" }> =>
+        event.type === "timeline.item" && event.item.type === "user_message",
+    );
+    expect(firstTurnId).toMatch(/^turn-[0-9a-f]{8}-1$/);
+    expect(secondTurnId).toMatch(/^turn-[0-9a-f]{8}-1$/);
+    expect(firstTurnId).not.toBe("turn-1");
+    expect(secondTurnId).not.toBe(firstTurnId);
+    expect(firstPrompt?.result).toMatchObject({ type: "turn", turnId: firstTurnId });
+    expect(firstUser?.item.id).toBe(`user-${firstTurnId?.slice(5, -2)}-1`);
+  });
+
+  it("waits for the OmO child to exit before acknowledging session.close", async () => {
+    harnessState.holdExit = true;
+    const { connection, events } = await connect();
+    await openSession(connection, { sessionId: "close-wait" });
+
+    const closed = nextEvent(connection, (event) => event.type === "session.closed" && event.sessionId === "close-wait");
+    const completed = nextEvent(connection, (event) => event.type === "request.completed" && event.requestId === "close-wait-1");
+    await connection.send({ type: "session.close", requestId: "close-wait-1", sessionId: "close-wait" });
+    await settleRealIo();
+
+    expect(events.some((event) => event.type === "session.closed")).toBe(false);
+    expect(events.some((event) => event.type === "request.completed" && event.requestId === "close-wait-1")).toBe(false);
+
+    harnessState.releaseExit?.();
+    await Promise.all([closed, completed]);
+    expect(events.filter((event) => event.type === "session.closed" && event.sessionId === "close-wait")).toHaveLength(1);
+  });
+
+  it("still completes session.close after the exit grace when the child never exits", async () => {
+    const logs = vi.spyOn(console, "log").mockImplementation(() => {});
+    harnessState.holdExit = true;
+    const { connection, events } = await connect();
+    await openSession(connection, { sessionId: "close-bound" });
+    vi.useFakeTimers();
+
+    const closed = nextEvent(connection, (event) => event.type === "session.closed" && event.sessionId === "close-bound");
+    const completed = nextEvent(connection, (event) => event.type === "request.completed" && event.requestId === "close-bound-1");
+    await connection.send({ type: "session.close", requestId: "close-bound-1", sessionId: "close-bound" });
+    await vi.advanceTimersByTimeAsync(CLOSE_EXIT_WAIT_MS - 1);
+    expect(events.some((event) => event.type === "session.closed")).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(1);
+    await Promise.all([closed, completed]);
+    expect(events.filter((event) => event.type === "session.closed" && event.sessionId === "close-bound")).toHaveLength(1);
+    expect(logs.mock.calls.some(([line]) => String(line).includes("still running after close grace"))).toBe(true);
+    logs.mockRestore();
   });
 });
 

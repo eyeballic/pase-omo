@@ -33,7 +33,7 @@ function turnHarness(stats: unknown) {
     },
     closed: false,
     state: {},
-    activeTurnId: "turn-1",
+    activeTurnId: "turn-0123abcd-1",
     turnSeq: 0,
     messageSeq: 0,
     textBuffers: new Map<string, string>(),
@@ -138,7 +138,7 @@ test("an assistant message_end usage rides the agent_end that carries no message
   const [usage] = usageEvents(events);
   expect(usage).toMatchObject<Partial<UsageEvent>>({
     sessionId: "agent-1",
-    turnId: "turn-1",
+    turnId: "turn-0123abcd-1",
     usage: {
       inputTokens: 21725,
       outputTokens: 82,
@@ -220,7 +220,7 @@ test("contextUsage from get_session_stats rides the completed turn without dropp
   expect(context).toEqual<UsageEvent>({
     type: "session.usage",
     sessionId: "agent-1",
-    turnId: "turn-1",
+    turnId: "turn-0123abcd-1",
     usage: {
       inputTokens: 10,
       outputTokens: 5,

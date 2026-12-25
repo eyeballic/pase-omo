@@ -61,8 +61,12 @@ test("a handled prompt completes its turn without a model turn", async () => {
 
   // The prompt response is the completion signal: no agent_end was delivered.
   expect(call).toHaveBeenCalledWith("prompt", { message: "/todo" }, 86_400_000);
+  const started = events.find(
+    (event): event is TurnEvent => event.type === "session.turn" && event.state === "started",
+  );
+  expect(started?.turnId).toMatch(/^turn-[0-9a-f]{8}-1$/);
   const [turn] = completed(events);
-  expect(turn?.turnId).toBe("turn-1");
+  expect(turn?.turnId).toBe(started?.turnId);
   // A command-only turn ran no model, so it has no timing rows to show.
   expect(turn && "metrics" in turn).toBe(false);
 });

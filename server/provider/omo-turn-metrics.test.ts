@@ -24,7 +24,7 @@ function turnHarness(options: HarnessOptions = {}) {
     },
     closed: false,
     state: {},
-    activeTurnId: "turn-1",
+    activeTurnId: "turn-0123abcd-1",
     pendingTodoItems: undefined,
     lastTodoSignature: undefined,
     textBuffers: new Map<string, string>(),
@@ -182,7 +182,7 @@ test("a retry discards the failed attempt's steps and tool clock", () => {
 
   session["completeTurn"]({ type: "agent_end", willRetry: true, messages: [] });
   expect(completed(events)).toHaveLength(0);
-  expect(session["activeTurnId"]).toBe("turn-1");
+  expect(session["activeTurnId"]).toBe("turn-0123abcd-1");
   expect(session["turnSteps"]).toEqual([]);
   expect(session["turnToolStarts"].size).toBe(0);
   expect(session["turnToolRuns"]).toEqual([]);

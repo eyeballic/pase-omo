@@ -208,7 +208,12 @@ test("d: a failing compact adds one error row and the session keeps working", as
   session.prompt("m2", "hello", [], false);
   const prompt = calls.find((entry) => entry.command === "prompt");
   expect(prompt?.params).toMatchObject({ message: "hello" });
-  expect(session["activeTurnId"]).toBe("turn-1");
+  const started = events.find(
+    (event): event is Extract<ProviderEvent, { type: "session.turn" }> =>
+      event.type === "session.turn" && event.state === "started",
+  );
+  expect(started?.turnId).toMatch(/^turn-[0-9a-f]{8}-1$/);
+  expect(session["activeTurnId"]).toBe(started?.turnId);
 });
 
 test("e: the compact payload never uses the name `instructions`", async () => {
